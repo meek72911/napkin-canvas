@@ -26,7 +26,7 @@ fn is_absolute_path(path: str) -> bool {
 }
 
 fn join_path(base: str, child: str) -> str {
-    if std.os.target() is .Windows { return std.path.join_in(.Windows, base, child) }
+    if std.os.target() is .Windows { return model.portable_path(std.path.join_in(.Windows, base, child)) }
     if is_absolute_path(child) || base.is_empty() { return child.clone() }
     let out: str = base.clone()
     if !is_sep_in(out, out.byte(out.len() - 1)) { out.push("/") }

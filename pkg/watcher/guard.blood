@@ -136,7 +136,7 @@ priv fn has_mark(mut m: Marks, key: str, hash: str, now: u64, ttl: u64) -> bool 
 /// Canonical key so `/var/...` vs `/private/var/...` or `./x` spellings of one file match, even
 /// before the file exists or after it is gone.
 priv fn guard_key(path: str) -> str needs { std.sys.Fs } {
-    if (try std.sys.Fs.resolve(path)) is .Ok(canonical) { return canonical.clone() }
+    if (try std.sys.Fs.resolve(path)) is .Ok(canonical) { return model.portable_path(canonical) }
     let absolute: str = absolute_normalized(path)
     let parent: str = parent_path(absolute)
     let name: str = file_name_of(absolute)

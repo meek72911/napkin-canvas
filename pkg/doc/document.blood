@@ -226,7 +226,7 @@ pub fn ArtboardDoc.reload_assets(mut d: ArtboardDoc, mut e: Engine) needs { sk.L
 /// Whether the document loaded `path` (compared after canonicalisation).
 pub fn ArtboardDoc.depends_on(d: ArtboardDoc, path: str) -> bool needs { std.sys.Fs } {
     let real: str = std.sys.Fs.resolve(path) catch { _ => path.clone() }
-    d.loaded_assets.contains(real)
+    d.loaded_assets.contains(model.portable_path(real))
 }
 
 /// Changes the viewport (CSS px) and scale, then styles and lays out again. Values that make no
@@ -368,7 +368,7 @@ priv fn validate_viewport(viewport: [u32; 2], scale: f32) fails { HtmlError } {
 }
 
 priv fn canonicalize(path: str) -> str needs { std.sys.Fs } fails { HtmlError } {
-    std.sys.Fs.resolve(path) catch { e => fail HtmlError.Io { path: path.clone(), source: e } }
+    model.portable_path(std.sys.Fs.resolve(path) catch { e => fail HtmlError.Io { path: path.clone(), source: e } })
 }
 
 priv fn read_html(path: str) -> str needs { std.sys.Fs } fails { HtmlError } {

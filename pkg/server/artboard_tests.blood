@@ -72,7 +72,7 @@ priv fn patch_cover(h: Harness) needs { PlayServices } fails { Trouble } {
     let path = "${h.workspace}/01-cover.html"
     let original = read_file(path)
     let revision = revision_of(original)
-    set_mode(path, 0o600)?
+    if !(std.os.target() is .Windows) { set_mode(path, 0o600)? }
 
     // Surgical patch: only the h1 line changes, the revision moves on.
     let patched = h.ok("artboard.patch", "Fable", "{'cardId':'1A','selector':'h1','style':{'color':'#ff0000'},'revision':'$revision'}")?
@@ -85,7 +85,7 @@ priv fn patch_cover(h: Harness) needs { PlayServices } fails { Trouble } {
     let changed = changed_lines(original, after)
     assert changed.len() == 1
     assert changed[0].contains("color") && changed[0].contains("#ff0000")
-    assert mode_of(path)? == 0o600 // a patch keeps the file's mode
+    assert mode_of(path)? == (if std.os.target() is .Windows { 0o644 } else { 0o600 }) // Windows mode is a projection; POSIX mode preserved
 
     // A stale revision is refused with 409 and the current revision.
     let conflict = h.call("artboard.patch", "Codex", "{'cardId':'1A','selector':'h1','text':'Nope','revision':'$revision'}")?

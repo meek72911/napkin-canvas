@@ -1,6 +1,12 @@
 /// Windows filesystem path boundaries; independent of the current host for lexical tests.
 namespace model
 
+/// Stable spelling of paths that cross app, renderer, watcher and server boundaries.
+/// Preserve POSIX literal backslashes and Windows filename casing.
+pub fn portable_path(path: str) -> str {
+    if std.os.target() is .Windows { path.replace("\\", "/") } else { path.clone() }
+}
+
 /// A real Win32 filename component; rejects DOS devices, streams and aliases to other names.
 /// This is a lexical screen, not a replacement for canonical filesystem containment checks.
 pub fn windows_component_ok(name: str) -> bool {
@@ -41,6 +47,11 @@ pub fn same_windows_share(a: str, b: str) -> bool {
     let .Some(left) = windows_share_root(a) else { return false }
     let .Some(right) = windows_share_root(b) else { return false }
     left.eq_ignore_ascii_case(right)
+}
+
+test "portable path spelling preserves filename case and POSIX literal backslashes" {
+    assert portable_path("C:\\Deck\\Slide.html") == (if std.os.target() is .Windows { "C:/Deck/Slide.html" } else { "C:\\Deck\\Slide.html" })
+    assert portable_path("/home/Deck/Slide.html") == "/home/Deck/Slide.html"
 }
 
 test "Windows names and network volume classification are lexical" {

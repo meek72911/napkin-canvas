@@ -5,7 +5,7 @@ fn server_config(args: ServeArgs) -> server.ServerConfig needs { std.sys.Fs, Sys
     let workspace: Option<str> = .None
     if args.dir is .Some(dir) { workspace = .Some(existing_dir(dir)?) }
     let data_dir = ".canvas-data"
-    if workspace is .Some(folder) { data_dir = std.path.join(folder, ".canvas-data") }
+    if workspace is .Some(folder) { data_dir = model.portable_path(std.path.join_in(std.path.host_flavor(), folder, ".canvas-data")) }
     if args.data_dir is .Some(asked) { data_dir = asked.clone() }
     let origins: Vec<str> = []
     for origin in args.allowed_origins {

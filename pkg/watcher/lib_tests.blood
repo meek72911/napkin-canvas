@@ -575,6 +575,20 @@ test "a bell rings for a saved file, for a call, and not by itself" {
             let dirs: Set<str> = Set.new()
             let _ = dirs.insert(root.clone())
             let _ = bell.follow(dirs)
+            if std.os.target() is .Windows {
+                // Windows currently uses the watcher's bounded polling fallback,
+                // not a native Bell source; verify the fallback rather than assume
+                // FSEvents/inotify are available on this OS.
+                assert bell.is_deaf()
+                let before: u64 = std.sys.Clock.now()
+                assert !bell.wait(10000)
+                assert std.sys.Clock.now() - before < 1000000000
+                waker.wake()
+                let woke: u64 = std.sys.Clock.now()
+                assert !bell.wait(10000)
+                assert std.sys.Clock.now() - woke < 1000000000
+                return
+            }
             assert !bell.is_deaf()
             // FSEvents may still tell of the file made before.
             while bell.wait(200) {}
@@ -613,7 +627,7 @@ test "windows drive paths normalize, join and discover across drives" {
     assert !is_absolute_path("C:relative")
     assert normalize_path("C:\\a\\b\\..\\c\\") == "C:/a/c"
     assert normalize_path("C:\\") == "C:/"
-    assert join_path("D:\\napkin-canvas", "C:\\temp\\deck") == "C:\\temp\\deck"
+    assert join_path("D:\\napkin-canvas", "C:\\temp\\deck") == (if std.os.target() is .Windows { "C:/temp/deck" } else { "C:\\temp\\deck" })
     assert parent_path("C:/a/b.html") == "C:/a"
     assert parent_path("C:/b.html") == "C:/"
     assert parent_path("C:/") == ""

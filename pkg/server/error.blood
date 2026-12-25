@@ -53,7 +53,9 @@ pub fn ServerError.storage(message: str, path: Option<str>, source: std.sys.IoEr
     if path is .Some(p) { details.text("path", p) }
     if source.kind is .Denied {
         details.text("code", "permission_denied")
-        details.text("hint", PERMISSION_HINT)
+        details.text("hint", if std.os.target() is .Windows {
+            "The operating system refused access to this file or folder. On Windows, check Properties > Security and whether another program holds the file, then retry with the existing access. Unsaved changes stay in this window until they are saved."
+        } else { PERMISSION_HINT })
     }
     ServerError { kind: .Storage, message: message.clone(), details }
 }

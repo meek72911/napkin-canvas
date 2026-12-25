@@ -1,7 +1,7 @@
 /// Paths the commands are given.
 namespace napkin
 
-fn file_name(path: str) -> str { (try std.path.file_name(path)).ok() ?? path.clone() }
+fn file_name(path: str) -> str { (try std.path.file_name_in(std.path.host_flavor(), path)).ok() ?? path.clone() }
 
 /// `path` from the root with links followed. It must exist.
 fn canonical(path: str) -> str needs { std.sys.Fs, Sys } fails { std.sys.IoError } {

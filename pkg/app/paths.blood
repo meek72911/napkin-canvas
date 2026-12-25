@@ -18,4 +18,6 @@ priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
 }
 
 /// `path` with its links resolved, or as it is when nothing is there.
-priv fn canonical(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) catch { _ => path.clone() } }
+priv fn canonical(path: str) -> str needs { std.sys.Fs } {
+    model.portable_path(std.sys.Fs.resolve(path) catch { _ => path.clone() })
+}

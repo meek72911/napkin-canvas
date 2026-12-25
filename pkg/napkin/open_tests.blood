@@ -7,10 +7,10 @@ test "open finds the folder, its data and the theme" {
         let deck = opening(OpenArgs { dir: .Some("examples/demo-deck"), project: "demo" })?
         let .Some(board) = deck.board else { fail failure("unexpected") }
         assert board.workspace_dir == canonical("examples/demo-deck")? && board.project == "demo"
-        assert board.data_dir == std.path.join(board.workspace_dir, ".canvas-data")
+        assert board.data_dir == model.portable_path(std.path.join_in(std.path.host_flavor(), board.workspace_dir, ".canvas-data"))
         let own = opening(OpenArgs { dir: .Some("examples/demo-deck"), data_dir: .Some("some/data") })?
         let .Some(moved) = own.board else { fail failure("unexpected") }
-        assert moved.data_dir == std.path.join(std.sys.cwd()?, "some/data")
+        assert moved.data_dir == model.portable_path(std.path.join_in(std.path.host_flavor(), std.sys.cwd()?, "some/data"))
         let .Err(why) = (try opening(OpenArgs { dir: .Some("no-such-board-anywhere") })) else { fail failure("unexpected") }
         assert why.message.contains("It is not the name of a board either.")
     }

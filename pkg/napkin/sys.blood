@@ -19,5 +19,5 @@ fn real_path(path: str) -> Option<str> needs { Sys } {
     }
     let end: u64 = 0
     while end < out.len() && out[end] != 0 { end += 1 }
-    .Some(std.text.from_utf8_lossy(out[0..end]))
+    .Some(model.portable_path(std.text.from_utf8_lossy(out[0..end])))
 }

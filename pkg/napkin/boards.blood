@@ -10,7 +10,7 @@ fn board_named(known: Vec<model.BoardRecord>, name: str) -> Option<model.BoardRe
     needs { std.sys.Env, std.sys.Fs, Sys }
     fails { Failure }
 {
-    if name.starts_with("/") { return .None }
+    if name.starts_with("/") || (std.os.target() is .Windows && (name.contains("\\") || name.contains(":"))) { return .None }
     let parts: Vec<str> = []
     for part in name.split("/") {
         // A `.` in the middle of a path stands for nothing.

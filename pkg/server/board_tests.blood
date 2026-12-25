@@ -37,7 +37,13 @@ fn play_unreadable(h: Harness) needs { PlayServices } fails { Trouble } {
     h.ok("card.add", "", "{'kind':'note','text':'kept'}")?
     let file = "${h.root}/data/projects/deck/board.json"
     set_mode(file, 0)?
-    if (try std.sys.Fs.read(file)) is .Ok(_) { return } // running as root: nothing is unreadable
+    defer { let _ = try set_mode(file, 0o644) }
+    if (try std.sys.Fs.read(file)) is .Ok(_) {
+        set_mode(file, 0o644)?
+        // POSIX root bypasses mode bits; Windows runner must prove the actual ACL denial.
+        assert !(std.os.target() is .Windows)
+        return
+    }
     let read = h.call("board.get", "", "{}")?
     let update = h.call("card.add", "", "{'kind':'note','text':'lost?'}")?
     set_mode(file, 0o644)?
@@ -46,7 +52,7 @@ fn play_unreadable(h: Harness) needs { PlayServices } fails { Trouble } {
     assert read.at("code") == "permission_denied"
     assert read.at("path").ends_with("board.json")
     assert read.at("error").contains("board.json")
-    assert read.at("hint").contains("Privacy & Security")
+    assert read.at("hint").contains(if std.os.target() is .Windows { "Security" } else { "Privacy & Security" })
     assert update.status == 500
     assert update.at("code") == "permission_denied"
     // Once access is back the board is as it was.

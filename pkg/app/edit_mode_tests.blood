@@ -317,6 +317,7 @@ test "undo in a file leaves what an agent wrote since, and leaves the file alone
 
         // An edit that could not be written is no step.
         assert allow(dir, "555")
+        defer { let _ = allow(dir, "755") }
         let written: Option<()> = try { retitle(mut m, mut ui, "Mine")? }
         assert allow(dir, "755") && written.is_none() && !m.can_undo("slide-1") && text_of(path)? == over
         m.cancel_inline_edit()

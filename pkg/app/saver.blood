@@ -131,12 +131,13 @@ priv fn announce_write(state: server.AppState, project: str, workspace: str, hom
     needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, model.StoreListener }
 {
     let shown: Vec<(str, str)> = []
+    let written_path: str = canonical(path)
     let recorded = try {
         state.store.transact(project, { mut board =>
             for i in 0..board.cards.len() {
                 if !(board.cards[i].kind is .Artboard) { continue }
                 let raw = board.cards[i].html_path.clone() ?? ""
-                if resolve_source_path(raw, workspace, home) != .Some(path.clone()) { continue }
+                if resolve_source_path(raw, workspace, home) != .Some(written_path.clone()) { continue }
                 board.cards[i].revision = .Some(revision.clone())
                 shown.push((board.cards[i].id.clone(), raw))
             }

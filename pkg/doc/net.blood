@@ -68,11 +68,11 @@ fn FileNet.load_file(mut n: FileNet, url: str) -> Option<Vec<u8>> needs { std.sy
                 src.push_io_error(mut reason, e)
             }
             n.fail_with(url, move reason)
-            n.missing_files.push(path)
+            n.missing_files.push(model.portable_path(path))
             return .None
         }
     }
-    let real: str = std.sys.Fs.resolve(path) catch { _ => path.clone() }
+    let real: str = model.portable_path(std.sys.Fs.resolve(path) catch { _ => path.clone() })
     if !n.loaded_files.contains(real) { n.loaded_files.push(real) }
     .Some(bytes)
 }

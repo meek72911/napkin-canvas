@@ -39,14 +39,23 @@ test "the connect command runs from any terminal" {
         defer std.test.TempDir.close_quiet(move temp)
         let bin = "${temp.path()}/bin"
         std.sys.Fs.make_dir_all(bin)?
-        std.sys.write_text("$bin/napkin", "")?
-        let dirs = "/nowhere:$bin"
-        assert program_for_terminal("$bin/napkin", dirs) == "napkin"
-        // Started from the Dock: not on the PATH, and the path has a space in it.
-        let app = "/Applications/Napkin Canvas.app/Contents/MacOS/napkin"
-        assert program_for_terminal(app, dirs) == "'$app'"
-        assert program_for_terminal("/a/it's", "") == r"'/a/it'\''s'"
-        assert program_for_terminal("/usr/local/bin/other", dirs) == "/usr/local/bin/other"
+        if std.os.target() is .Windows {
+            std.sys.write_text("$bin/napkin.exe", "")?
+            let dirs = "C:/nowhere;$bin"
+            assert program_for_terminal("$bin/napkin.exe", dirs) == "napkin.exe"
+            let app = "C:/Program Files/Napkin Canvas/napkin.exe"
+            assert program_for_terminal(app, dirs) == "& '$app'"
+            assert program_for_terminal("C:/a/it's.exe", "") == "& 'C:/a/it''s.exe'"
+        } else {
+            std.sys.write_text("$bin/napkin", "")?
+            let dirs = "/nowhere:$bin"
+            assert program_for_terminal("$bin/napkin", dirs) == "napkin"
+            // Started from the Dock: not on the PATH, and the path has a space in it.
+            let app = "/Applications/Napkin Canvas.app/Contents/MacOS/napkin"
+            assert program_for_terminal(app, dirs) == "'$app'"
+            assert program_for_terminal("/a/it's", "") == r"'/a/it'\''s'"
+            assert program_for_terminal("/usr/local/bin/other", dirs) == "/usr/local/bin/other"
+        }
 
         // The message names no agent, and its first line, which is what the row shows, carries the
         // command.

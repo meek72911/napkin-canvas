@@ -71,9 +71,12 @@ fn play_files(h: Harness) needs { PlayServices } fails { Trouble } {
     assert back.at("content") == "body { background: #111; }\n"
     assert back.at("revision") == written.at("revision")
     // Writing again makes the file anew; only a patch keeps its mode.
-    set_mode("${h.workspace}/styles/extra.css", 0o600)?
+    // POSIX mode 0600/0644 distinguishes group/other bits; Windows ACLs do not.
+    // Native Windows denial/recovery is covered by the unreadable-board test.
+    if !(std.os.target() is .Windows) { set_mode("${h.workspace}/styles/extra.css", 0o600)? }
     h.ok("file.write", "Fable", "{'path':'styles/extra.css','content':'p {}'}")?
     assert mode_of("${h.workspace}/styles/extra.css")? == 0o644
+    assert read_file("${h.workspace}/styles/extra.css") == "p {}"
 
     // Bytes, in base64.
     let png = h.ok("file.write", "Fable", "{'path':'assets/pixel.png','content':'$PIXEL_PNG','encoding':'base64'}")?

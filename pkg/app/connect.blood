@@ -21,6 +21,7 @@ priv fn agent_message(program: str, url: str) -> str {
     out.push("Napkin Canvas is the board I look at your designs on. Add that command to your own MCP ")
     out.push("settings as a local (stdio) server named napkin. If it only loads after a restart, tell ")
     out.push("me. Then call its agent_join tool and follow the instructions the server gives you.\n\n")
+    if std.os.target() is .Windows { out.push("Windows: use PowerShell for the shell examples. In MCP settings, enter the executable name/path itself (without the call operator or shell quotes) and separate arguments.\n\n") }
     out.push("If you cannot add MCP servers, use the shell instead: `$program api OP JSON` runs any ")
     out.push("operation (`$program api artboard.list`), and `$program shot`, `$program inspect` ")
     out.push("and `$program patch` work on one file.$elsewhere\n\n")
@@ -33,12 +34,19 @@ priv fn agent_message(program: str, url: str) -> str {
 /// How a terminal can run the program at `exe`: `napkin` when that is what the shell finds in
 /// `path_var`, else its full path, quoted. An app started from the Dock has no `napkin` on its `PATH`.
 priv fn program_for_terminal(exe: str, path_var: str) -> str needs { std.sys.Fs } {
-    for dir in std.text.split(path_var, ":") {
-        let candidate = std.path.join(dir, "napkin")
+    let windows = std.os.target() is .Windows
+    let binary: str = if windows { "napkin.exe" } else { "napkin" }
+    for dir in std.text.split(path_var, if windows { ";" } else { ":" }) {
+        let candidate = std.path.join_in(std.path.host_flavor(), dir, binary)
         if !is_file(candidate) { continue }
-        if canonical(candidate) == canonical(exe) { return "napkin" }
+        let found = canonical(candidate)
+        let running = canonical(exe)
+        if (if windows { found.eq_ignore_ascii_case(running) } else { found == running }) { return binary }
         break
     }
+    // PowerShell requires the call operator for a quoted executable path.
+    // MCP settings use the unquoted executable name/path and separate args.
+    if windows { return "& '${std.text.replace(exe, "'", "''")}'" }
     if is_plain(exe) { exe.clone() } else { "'${std.text.replace(exe, "'", "'\\''")}'" }
 }
 

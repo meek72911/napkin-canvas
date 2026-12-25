@@ -1,6 +1,30 @@
 namespace app
 
 priv fn allow(file: str, mode: str) -> bool needs { std.sys.Process } {
+    if std.os.target() is .Windows {
+        // The test owns this freshly-created path. Deny only the CI user's
+        // explicit read/write or directory-add rights, then remove that deny.
+        // Do not require admin, change inheritance or touch other ACL entries.
+        let identity = std.sys.command("whoami.exe")
+        identity.args = ["/user", "/fo", "csv", "/nh"]
+        let output: str = try { std.sys.Process.run(identity)?.stdout.clone() } catch { _ => return false }
+        let fields = output.trim().split(",")
+        if fields.len() != 2 { return false }
+        let sid: str = fields[1].trim().replace("\"", "")
+        if !sid.starts_with("S-1-") { return false }
+        for b in std.bytes.of_str(sid[2..]) { if !(b == '-' || (b >= '0' && b <= '9')) { return false } }
+        let cmd = std.sys.command("icacls.exe")
+        let native: str = file.replace("/", "\\")
+        if mode == "000" {
+            cmd.args = [native.clone(), "/deny", "*${sid}:(RD,WD,AD,DE)"]
+        } else if mode == "555" {
+            cmd.args = [native.clone(), "/deny", "*${sid}:(WD,AD,DC)"]
+        } else if mode == "644" || mode == "755" {
+            cmd.args = [native.clone(), "/remove:d", "*$sid"]
+        } else { return false }
+        try { std.sys.Process.run(cmd)? } catch { _ => return false }
+        return true
+    }
     let cmd = std.sys.command("/bin/chmod")
     cmd.args = [mode.clone(), file.clone()]
     try { std.sys.Process.run(cmd)? } catch { _ => return false }
@@ -82,6 +106,7 @@ test "a refused save is kept and goes through when access comes back" {
         blank(s.state, "retry")?
         let file = "$dir/.canvas-data/projects/retry/board.json"
         assert allow(file, "000")
+        defer { let _ = allow(file, "644") }
         let edited = noted(model.Board {}, "kept")?
         let saver = Saver.new()
         defer saver.release()
@@ -120,6 +145,7 @@ test "an edit refused until the very end is tried once more on closing" {
         blank(s.state, "late")?
         let file = "$dir/.canvas-data/projects/late/board.json"
         assert allow(file, "000")
+        defer { let _ = allow(file, "644") }
         let edited = noted(model.Board {}, "kept")?
         let done = false
         let saver = Saver.new()

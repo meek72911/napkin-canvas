@@ -1137,7 +1137,9 @@ priv fn resolve_local_ref_in(base: str, reference: str, windows: bool) -> Option
         return .Some(path)
     }
     if host != "" && !host.eq_ignore_ascii_case("localhost") { return .None }
-    if is_file_url || is_absolute_path(decoded) { .Some(normalize_path(decoded)) } else { .Some(normalize_path(join_path(base, decoded))) }
+    // Explicit POSIX semantics must not depend on the host running the resolver.
+    if is_file_url || std.path.is_abs_in(.Posix, decoded) { .Some(std.path.normalize_in(.Posix, decoded)) }
+    else { .Some(std.path.normalize_in(.Posix, std.path.join_in(.Posix, base, decoded))) }
 }
 
 /// `scheme:` per RFC 3986 (letter, then letters/digits/`+`/`-`/`.`), at least two characters so
