@@ -625,3 +625,19 @@ test "windows drive paths normalize, join and discover across drives" {
         })?
     }
 }
+
+
+test "Windows watcher only follows selected shares and valid file URL components" {
+    assert resolve_local_ref_in("C:/deck", "file://evil/share/a.png", true).is_none()
+    assert resolve_local_ref_in("C:/deck", "file:///C:/a%20b.png", true) == .Some("C:/a b.png")
+    assert resolve_local_ref_in("C:/deck", "file:///C:/nul.png", true).is_none()
+    assert resolve_local_ref_in("C:/deck", "C:relative.png", true).is_none()
+    assert resolve_local_ref_in("C:/deck", "a%00.png", true).is_none()
+    assert resolve_local_ref_in("C:/deck", "a%+A.png", true).is_none()
+    assert resolve_local_ref_in("//server/share/board", "file://server/share/a.png", true) == .Some("//server/share/a.png")
+    assert resolve_local_ref_in("//server/share/board", "../a.png", true) == .Some("//server/share/a.png")
+    assert resolve_local_ref_in("//server/share/board", "file://server/other/a.png", true).is_none()
+    assert resolve_local_ref_in("//server/share/board", "file://evil/share/a.png", true).is_none()
+    assert resolve_local_ref_in("/deck", "file://evil/share/a.png", false).is_none()
+    assert resolve_local_ref_in("/deck", "file:///tmp/a%5Cb.png", false) == .Some("/tmp/a\\b.png")
+}

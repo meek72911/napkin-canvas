@@ -230,6 +230,16 @@ pub fn next_drawable() -> Option<Drawable> needs { Sys } {
     }
 }
 
+/// CPU presentation on Windows must not create or retain a DXGI swap chain on this HWND.
+/// Each frame goes directly to the retained Win32 DIB.
+pub fn next_cpu_drawable() -> Option<Drawable> needs { Sys } {
+    if std.os.target() is .Windows {
+        WinHost.d3d_win_shutdown()
+        let m = win_metrics()
+        if m.width == 0 || m.height == 0 { .None } else { .Some(Drawable { texture: 0, width: m.width, height: m.height }) }
+    } else { next_drawable() }
+}
+
 priv fn take_drawable() -> Option<Drawable> needs { Sys } {
     if !on_main_thread() { return .None }
     let Some(layer) = with_shell({ s => s.layer }) else { return .None }
@@ -264,8 +274,13 @@ pub fn present() needs { Sys } {
         let_go(taken)
         Kit.pool_pop(pool)
     } else if std.os.target() is .Windows {
-        WinHost.d3d_win_present()
+        let _ = WinHost.d3d_win_present()
     }
+}
+
+/// Windows present status: 1 = displayed, 2 = occluded/retry, 0 = failed.
+pub fn present_windows() -> i32 needs { Sys } {
+    if std.os.target() is .Windows { WinHost.d3d_win_present() } else { 0 }
 }
 
 pub fn discard_drawable() needs { Sys } {

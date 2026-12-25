@@ -77,3 +77,17 @@ test "objects are written with their names in order" {
     assert o.finish() == "{\"a\":{\"y\":{},\"z\":[{\"c\":\"}\\\"\",\"d\":1e+16}]},\"b\":\"x\\n\"}"
     assert members("{\"a\":[1,2],\"b\":{\"c\":3}}").finish() == "{\"a\":[1,2],\"b\":{\"c\":3}}"
 }
+
+
+test "Windows file operations reject case aliases, streams and reserved components" {
+    for rel in [".CANVAS-DATA/board.json", "BOARD.JSON", "folder/board.JSON ", "board.json.", "folder/a:stream", "folder/CON.txt", "folder/LPT².png"] {
+        assert forbidden_for(rel, true, true).is_some()
+    }
+    assert forbidden_for(".Canvas-Data/not-fonts/x", false, true).is_some()
+    assert forbidden_for(".CANVAS-DATA/FONTS/font.woff2", false, true).is_none()
+    assert forbidden_for("folder/normal name.html", true, true).is_none()
+    assert forbidden_for("folder/日本語.html", true, true).is_none()
+    // POSIX filenames remain case-sensitive and support colons.
+    assert forbidden_for("BOARD.JSON", true, false).is_none()
+    assert forbidden_for("foo:bar.txt", true, false).is_none()
+}

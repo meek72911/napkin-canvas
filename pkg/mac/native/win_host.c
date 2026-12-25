@@ -1,6 +1,15 @@
 // Native Win32 window host and CPU DIB presenter for Napkin Canvas on Windows.
 // Compiled only on Windows; empty translation unit on macOS and Linux.
 #ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -74,6 +83,7 @@ static HINSTANCE g_hinst = NULL;
 static int g_class_registered = 0;
 static volatile LONG g_woken = 0;
 static volatile LONG g_redraw_pending = 0;
+static volatile LONG g_close_pending = 0;
 static int g_tracking_mouse = 0;
 static int g_is_fullscreen = 0;
 static DWORD g_saved_style = 0;
@@ -98,7 +108,19 @@ static NkWinEvent g_queue[NK_QUEUE_CAP];
 static uint32_t g_q_head = 0;
 static uint32_t g_q_tail = 0;
 
+static uint32_t q_count(void) {
+    return (g_q_tail + NK_QUEUE_CAP - g_q_head) % NK_QUEUE_CAP;
+}
+
 static void q_push(const NkWinEvent *ev) {
+    if (g_q_head != g_q_tail &&
+        (ev->kind == NK_EV_POINTER_MOVED || ev->kind == NK_EV_RESIZED)) {
+        uint32_t previous = (g_q_tail + NK_QUEUE_CAP - 1) % NK_QUEUE_CAP;
+        if (g_queue[previous].kind == ev->kind) {
+            g_queue[previous] = *ev;
+            return;
+        }
+    }
     uint32_t next = (g_q_tail + 1) % NK_QUEUE_CAP;
     if (next == g_q_head) {
         // Drop oldest when full to stay bounded.
@@ -161,7 +183,8 @@ static void free_backbuffer(void) {
 }
 
 static int ensure_backbuffer(HWND hwnd, int w, int h) {
-    if (w <= 0 || h <= 0) return 0;
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384 ||
+        (uint64_t)w * (uint64_t)h > (256ULL * 1024 * 1024) / 4) return 0;
     if (g_dib && g_dib_w == w && g_dib_h == h) return 1;
     free_backbuffer();
     HDC hdc = GetDC(hwnd);
@@ -186,6 +209,11 @@ static int ensure_backbuffer(HWND hwnd, int w, int h) {
         return 0;
     }
     g_old_bmp = (HBITMAP)SelectObject(g_memdc, g_dib);
+    if (!g_old_bmp || (HGDIOBJ)g_old_bmp == HGDI_ERROR) {
+        g_old_bmp = NULL;
+        free_backbuffer();
+        return 0;
+    }
     g_dib_w = w;
     g_dib_h = h;
     return 1;
@@ -226,21 +254,24 @@ static void push_button(HWND hwnd, uint32_t button, uint32_t pressed, uint32_t c
     q_push(&ev);
 }
 
+extern int nk_d3d_win_has_swapchain(void);
+
 static LRESULT CALLBACK nk_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
-    case WM_CLOSE: {
-        NkWinEvent ev;
-        memset(&ev, 0, sizeof ev);
-        ev.kind = NK_EV_CLOSE;
-        q_push(&ev);
+    case WM_CLOSE:
+        // Closing must not be lost in a burst of input or resize notifications.
+        InterlockedExchange(&g_close_pending, 1);
         return 0;
-    }
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
-        if (g_memdc && g_dib && g_dib_w > 0 && g_dib_h > 0) {
+        if (nk_d3d_win_has_swapchain()) {
+            // The flip-model swap chain owns the client area; do not paint a GDI
+            // background over a presented GPU frame on expose.
+            InterlockedExchange(&g_redraw_pending, 1);
+        } else if (g_memdc && g_dib && g_dib_w > 0 && g_dib_h > 0) {
             BitBlt(hdc, 0, 0, g_dib_w, g_dib_h, g_memdc, 0, 0, SRCCOPY);
         } else {
             RECT rc;
@@ -419,18 +450,17 @@ static LRESULT CALLBACK nk_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DROPFILES: {
         HDROP hdrop = (HDROP)wp;
         UINT count = DragQueryFileW(hdrop, 0xFFFFFFFF, NULL, 0);
-        for (UINT i = 0; i < count; i++) {
-            wchar_t wpath[MAX_PATH];
-            UINT len = DragQueryFileW(hdrop, i, wpath, MAX_PATH);
-            if (len > 0) {
+        // Do not dispatch a truncated MAX_PATH string as a valid file. The
+        // event ABI is 512 UTF-8 bytes, so reject names that do not fit.
+        for (UINT i = 0; i < count && q_count() < NK_QUEUE_CAP - 32; i++) {
+            UINT len = DragQueryFileW(hdrop, i, NULL, 0);
+            wchar_t wpath[512];
+            if (len > 0 && len < 512 && DragQueryFileW(hdrop, i, wpath, len + 1) == len) {
                 NkWinEvent ev;
                 memset(&ev, 0, sizeof ev);
                 ev.kind = NK_EV_OPEN_FILE;
-                int u8 = WideCharToMultiByte(CP_UTF8, 0, wpath, (int)len, (char *)ev.text, (int)sizeof(ev.text) - 1, NULL, NULL);
-                if (u8 > 0) {
-                    ev.text[u8] = 0;
-                    q_push(&ev);
-                }
+                int u8 = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wpath, -1, (char *)ev.text, (int)sizeof(ev.text), NULL, NULL);
+                if (u8 > 1) q_push(&ev);
             }
         }
         DragFinish(hdrop);
@@ -573,6 +603,7 @@ int nk_win_open(const char *title_utf8, int width_pt, int height_pt, int resizab
     g_q_tail = 0;
     g_woken = 0;
     g_redraw_pending = 1;
+    g_close_pending = 0;
     g_tracking_mouse = 0;
     g_is_fullscreen = 0;
     g_last_mods = 0;
@@ -615,6 +646,7 @@ void nk_win_close(void) {
     g_q_tail = 0;
     g_woken = 0;
     g_redraw_pending = 0;
+    g_close_pending = 0;
     g_is_fullscreen = 0;
 }
 
@@ -728,7 +760,14 @@ int nk_win_present_bgra(const uint8_t *pixels, int width, int height) {
 
 static void pump_messages(void) {
     MSG msg;
-    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+    // Drain input incrementally so even a sustained mouse/resize storm cannot
+    // fill the ring faster than Blood consumes it or block a redraw indefinitely.
+    for (unsigned i = 0; i < 64 && q_count() < NK_QUEUE_CAP - 32; i++) {
+        if (!PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) break;
+        if (msg.message == WM_QUIT) {
+            InterlockedExchange(&g_close_pending, 1);
+            break;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -738,6 +777,10 @@ int nk_win_next_event(uint64_t timeout_ns, NkWinEvent *out) {
     if (!g_hwnd || !out) return 0;
     memset(out, 0, sizeof *out);
     pump_messages();
+    if (InterlockedExchange(&g_close_pending, 0) != 0) {
+        out->kind = NK_EV_CLOSE;
+        return 1;
+    }
     if (q_pop(out)) return 1;
     if (InterlockedExchange(&g_woken, 0) != 0) {
         out->kind = NK_EV_WOKEN;
@@ -757,8 +800,12 @@ int nk_win_next_event(uint64_t timeout_ns, NkWinEvent *out) {
         if (ms == 0 && timeout_ns > 0) ms = 1;
         wait_ms = (ms > 0x7FFFFFFFULL) ? 0x7FFFFFFFUL : (DWORD)ms;
     }
-    MsgWaitForMultipleObjects(0, NULL, FALSE, wait_ms, QS_ALLINPUT);
+    MsgWaitForMultipleObjectsEx(0, NULL, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     pump_messages();
+    if (InterlockedExchange(&g_close_pending, 0) != 0) {
+        out->kind = NK_EV_CLOSE;
+        return 1;
+    }
     if (q_pop(out)) return 1;
     if (InterlockedExchange(&g_woken, 0) != 0) {
         out->kind = NK_EV_WOKEN;

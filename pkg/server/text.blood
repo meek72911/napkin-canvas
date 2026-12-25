@@ -167,7 +167,7 @@ priv fn is_drive_abs(path: str) -> bool {
     path.len() >= 3 && is_ascii_alpha(path.byte(0)) && path.byte(1) == ':' && (path.byte(2) == '/' || path.byte(2) == '\\')
 }
 
-priv fn is_abs_path(path: str) -> bool { path.starts_with("/") || is_drive_abs(path) }
+priv fn is_abs_path(path: str) -> bool { path.starts_with("/") || is_drive_abs(path) || (std.os.target() is .Windows && model.windows_share_root(path).is_some()) }
 
 priv fn join_path(base: str, child: str) -> str {
     if is_abs_path(child) || base.is_empty() { return child.clone() }
@@ -178,7 +178,11 @@ priv fn join_path(base: str, child: str) -> str {
 priv fn path_parts(path: str) -> Vec<str> {
     let out: Vec<str> = []
     let abs = is_abs_path(path)
-    let work: str = if is_drive_abs(path) {
+    let share: Option<str> = if std.os.target() is .Windows { model.windows_share_root(path) } else { .None }
+    let work: str = if share is .Some(root) {
+        out.push(root.clone())
+        path[root.len()..path.len()].clone().replace("\\", "/")
+    } else if is_drive_abs(path) {
         let drive: str = ""
         drive.push_byte(path.byte(0))
         drive.push(":")
@@ -205,6 +209,7 @@ priv fn same_component(a: str, b: str) -> bool {
 priv fn strip_base(path: str, base: str) -> Option<str> {
     if is_abs_path(path) != is_abs_path(base) { return .None }
     if is_drive_abs(path) != is_drive_abs(base) { return .None }
+    if std.os.target() is .Windows && model.windows_share_root(path).is_some() != model.windows_share_root(base).is_some() { return .None }
     let parts = path_parts(path)
     let head = path_parts(base)
     if head.len() > parts.len() { return .None }
@@ -217,7 +222,7 @@ priv fn is_below(path: str, base: str) -> bool { strip_base(path, base).is_some(
 priv fn file_name(path: str) -> Option<str> {
     let parts = path_parts(path)
     if parts.is_empty() { return .None }
-    if is_drive_abs(path) && parts.len() == 1 { return .None }
+    if (is_drive_abs(path) || (std.os.target() is .Windows && model.windows_share_root(path).is_some())) && parts.len() == 1 { return .None }
     let last: str = parts[parts.len() - 1].clone()
     if last == ".." || last == "." { .None } else { .Some(last) }
 }
@@ -226,6 +231,10 @@ priv fn file_name(path: str) -> Option<str> {
 priv fn parent_path(path: str) -> Option<str> {
     let parts = path_parts(path)
     if parts.is_empty() { return .None }
+    if std.os.target() is .Windows && model.windows_share_root(path).is_some() {
+        if parts.len() <= 1 { return .None }
+        return .Some(std.text.join(parts.slice(0, parts.len() - 1), "/"))
+    }
     if is_drive_abs(path) {
         if parts.len() <= 1 { return .None }
         if parts.len() == 2 { return .Some("${parts[0]}/") }

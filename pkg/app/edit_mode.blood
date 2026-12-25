@@ -992,17 +992,25 @@ priv fn deck_cmp(a: model.Card, b: model.Card) -> Ordering {
     .Equal
 }
 
-/// The file a card's `htmlPath` or `image` names: `~/` is `home`, `file://` is dropped,
-/// relative paths are in `base`, links are followed. `None` for remote and `data:` URLs.
+/// The file a card's `htmlPath` or `image` names: `~/` is `home`; a file URL is decoded
+/// only by the same policy as the renderer. Relative paths are in `base`; links are followed.
 pub fn resolve_source_path(raw: str, base: str, home: str) -> Option<str> needs { std.sys.Fs } {
     let path = raw.trim()
-    if path.is_empty() || path.starts_with("http://") || path.starts_with("https://") || path.starts_with("data:") { return .None }
-    if path.starts_with("file://") {
-        path = doc.path_of_url(path) ?? path[7..].clone()
+    let folded = std.text.ascii_lower_str(path)
+    if path.is_empty() || folded.starts_with("http:") || folded.starts_with("https:") || folded.starts_with("data:") { return .None }
+    if folded.starts_with("file:") {
+        // Never slice a rejected URI into a relative filesystem path.
+        let .Some(local) = doc.path_of_url_for_base(path, doc.url_of_path(base)) else { return .None }
+        path = local
+    } else if path.contains("://") { return .None }
+    let flavor = std.path.host_flavor()
+    if path.starts_with("~/") { path = std.path.join_in(flavor, home, path[2..].clone()) }
+    if std.os.target() is .Windows {
+        let prefix = std.path.parse_win_prefix(std.bytes.of_str(path))
+        if prefix.kind is .Unc && !model.same_windows_share(base, path) { return .None }
+        if !(prefix.kind is .DriveAbs || prefix.kind is .Unc || prefix.kind is .Relative || prefix.kind is .Rooted) { return .None }
     }
-    if path.starts_with("~/") { path = std.path.join(home, path[2..].clone()) }
-    let is_win_drive = path.len() >= 3 && ((path.byte(0) >= 'A' && path.byte(0) <= 'Z') || (path.byte(0) >= 'a' && path.byte(0) <= 'z')) && path.byte(1) == ':' && (path.byte(2) == '/' || path.byte(2) == '\\')
-    if !path.starts_with("/") && !is_win_drive { path = std.path.join(base, path) }
+    if !std.path.is_abs_in(flavor, path) { path = std.path.join_in(flavor, base, path) }
     .Some(canonical(path))
 }
 

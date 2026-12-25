@@ -82,6 +82,7 @@ jobs:
   windows:
     name: Windows x64
     runs-on: windows-latest
+    timeout-minutes: 45
     defaults:
       run:
         shell: pwsh
@@ -91,49 +92,101 @@ jobs:
           git config --global core.autocrlf false
           git config --global core.eol lf
       - uses: actions/checkout@v7
-      - name: Install Blood
+      - name: Install Blood (official archive and digest)
         run: |
+          $ErrorActionPreference = 'Stop'
           $ver = (Select-String -Path workspace.blood -Pattern 'toolchain:\s*"([^"]+)"').Matches[0].Groups[1].Value
-          $url = "https://github.com/anomalyco/blood/releases/download/v$ver/blood-v$ver-x86_64-pc-windows-msvc.zip"
-          $zip = Join-Path $env:RUNNER_TEMP "blood.zip"
+          $name = "blood-$ver-windows-x86_64.zip"
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/anomalyco/blood/releases/tags/v$ver"
+          $asset = @($release.assets | Where-Object { $_.name -eq $name })
+          if ($asset.Count -ne 1) { throw "Expected exactly one official Windows compiler archive: $name" }
+          $expected = $asset[0].digest
+          if ($expected -notmatch '^sha256:[0-9a-f]{64}$') { throw "Official asset lacks valid SHA-256" }
+          $zip = Join-Path $env:RUNNER_TEMP $name
           $dest = Join-Path $env:RUNNER_TEMP "blood"
-          Invoke-WebRequest -Uri $url -OutFile $zip
-          Expand-Archive -Path $zip -DestinationPath $dest -Force
-          $bin = (Get-ChildItem -Path $dest -Filter blood.exe -Recurse | Select-Object -First 1).DirectoryName
-          Add-Content -Path $env:GITHUB_PATH -Value $bin
+          Invoke-WebRequest -Uri $asset[0].browser_download_url -OutFile $zip
+          $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected.Substring(7)) { throw "Blood compiler SHA-256 mismatch" }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dest -Force
+          $files = @(Get-ChildItem -Path $dest -Filter blood.exe -Recurse)
+          if ($files.Count -ne 1) { throw "Ambiguous blood.exe path" }
+          Add-Content -Path $env:GITHUB_PATH -Value $files[0].DirectoryName
+          $stores = @(Get-ChildItem -Path $dest -Directory -Filter std-store -Recurse)
+          if ($stores.Count -ne 1) { throw "Ambiguous or missing std-store directory" }
+          Add-Content -Path $env:GITHUB_ENV -Value "BLOOD_STD_STORE=$($stores[0].FullName)"
+      - name: Windows SDK and compiler environment
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'MSVC x64 SDK unavailable' }
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          foreach ($key in @('INCLUDE', 'LIB', 'LIBPATH', 'VCToolsInstallDir', 'WindowsSdkDir', 'WindowsSDKVersion')) {
+            $v = [Environment]::GetEnvironmentVariable($key)
+            if ($v) { Add-Content -Path $env:GITHUB_ENV -Value "$key=$v" }
+          }
+          foreach ($p in ($env:PATH -split ';')) {
+            if ($p -and (Test-Path -LiteralPath $p)) { Add-Content -Path $env:GITHUB_PATH -Value $p }
+          }
+          # Both clang and lld-link are required for Blood's native MSVC target.
+          Get-Command clang
+          Get-Command lld-link
+          blood --version
       - run: blood pkg fetch
       - run: blood check
       - name: Package tests
         run: |
-          blood test pkg/model
-          blood test pkg/mcp
-          blood test pkg/gpu
-          blood test pkg/render
+          $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($pkg in @('model','doc','src','watcher','server','mcp','mac','gpu','render','app','napkin')) {
+            blood test "pkg/$pkg"
+            if ($LASTEXITCODE -ne 0) { throw "Blood package tests failed: $pkg" }
+          }
       - name: Release build
         run: |
           New-Item -ItemType Directory -Path target/release -Force | Out-Null
           blood build --release pkg/napkin -o target/release/napkin.exe
-      - name: Isolated CLI and server smoke
+          if ($LASTEXITCODE -ne 0) { throw "Blood release build failed" }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Isolated native CLI, MCP and GUI acceptance
         run: |
-          $run = Join-Path $env:RUNNER_TEMP "napkin-ci-smoke"
-          New-Item -ItemType Directory -Path $run -Force | Out-Null
-          $deck = Join-Path $run "deck"
-          Copy-Item -Path examples/demo-deck -Destination $deck -Recurse
-          $env:HOME = $run
-          $env:NAPKIN_HOME = Join-Path $run "home"
-          $env:NAPKIN_DATA_DIR = Join-Path $run "data"
-          New-Item -ItemType Directory -Path $env:NAPKIN_HOME, $env:NAPKIN_DATA_DIR -Force | Out-Null
-          .\target\release\napkin.exe shot (Join-Path $deck "01-cover.html") -o (Join-Path $run "cover.png")
-          .\target\release\napkin.exe pdf $deck -o (Join-Path $run "deck.pdf")
-          .\target\release\napkin.exe inspect (Join-Path $deck "02-overview.html") > (Join-Path $run "inspect.json")
-          $p = Start-Process -FilePath .\target\release\napkin.exe -ArgumentList @('serve', $deck, '--host', '127.0.0.1', '--port', '4431') -PassThru -NoNewWindow
+          python tools/windows_acceptance.py --binary target/release/napkin.exe --out "$env:RUNNER_TEMP/napkin-windows-qa" --gui --require-d3d
+          if ($LASTEXITCODE -ne 0) { throw "Windows acceptance failed; inspect uploaded receipts" }
+      - name: Portable ZIP and isolated install/rollback verification
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./scripts/package-windows.ps1 -Version qa -SkipBuild
+          $zip = (Resolve-Path target/release-files/napkin-windows-x64-qa.zip).Path
+          $sha = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+          $exeHash = (Get-FileHash -LiteralPath target/release/napkin.exe -Algorithm SHA256).Hash
+          $install = Join-Path $env:RUNNER_TEMP 'napkin-install-test'
+          $exe = Join-Path $install 'napkin.exe'
+          $prev = Join-Path $install 'napkin.exe.prev'
+          $receipt = Join-Path $env:RUNNER_TEMP 'napkin-windows-qa/packaging.json'
+          & ./scripts/install-windows.ps1 -Action install -ZipPath $zip -ExpectedSha256 $sha -InstallDir $install -NoPathUpdate
+          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $exeHash) { throw 'Installed executable differs' }
+          & $exe --help
+          if ($LASTEXITCODE -ne 0) { throw 'Installed executable did not run' }
+          $badAccepted = $false
           try {
-            $ok = $false
-            for ($i = 0; $i -lt 40; $i++) {
-              Start-Sleep -Milliseconds 100
-              try { if ((Invoke-RestMethod -Uri "http://127.0.0.1:4431/health").ok) { $ok = $true; break } } catch {}
-            }
-            if (!$ok) { throw "Server health check failed" }
-          } finally {
-            if ($p -and !$p.HasExited) { Stop-Process -Id $p.Id -Force }
-          }
+            & ./scripts/install-windows.ps1 -Action install -ZipPath $zip -ExpectedSha256 ('0' * 64) -InstallDir $install -NoPathUpdate
+            $badAccepted = $true
+          } catch { if ($_ -notmatch 'SHA-256 mismatch') { throw } }
+          if ($badAccepted) { throw 'Corrupted checksum accepted' }
+          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $exeHash) { throw 'Checksum refusal mutated installed file' }
+          & ./scripts/install-windows.ps1 -Action install -ZipPath $zip -ExpectedSha256 $sha -InstallDir $install -NoPathUpdate
+          if ((Get-FileHash -LiteralPath $prev -Algorithm SHA256).Hash -ne $exeHash) { throw 'Backup missing or changed' }
+          & ./scripts/install-windows.ps1 -Action rollback -InstallDir $install -NoPathUpdate
+          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $exeHash) { throw 'Rollback did not restore backup' }
+          & ./scripts/install-windows.ps1 -Action uninstall -InstallDir $install -NoPathUpdate
+          if ((Test-Path -LiteralPath $exe) -or (Test-Path -LiteralPath $prev)) { throw 'Uninstall left executable or backup' }
+          @{ zipSHA256=$sha; exeSHA256=$exeHash; installedHelp=$true; badDigestRejected=$true; sameVersionRollback=$true; uninstalled=$true; noPathChanges=$true } | ConvertTo-Json | Set-Content -LiteralPath $receipt
+          Copy-Item -LiteralPath $zip -Destination (Join-Path $env:RUNNER_TEMP 'napkin-windows-qa')
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: windows-x64-acceptance
+          path: ${{ runner.temp }}/napkin-windows-qa
+          if-no-files-found: warn

@@ -240,6 +240,8 @@ fn ArtboardDoc.open_frame(mut d: ArtboardDoc, mut e: Engine, id: u32, size: [u32
     room.frames -= 1
     let before = room.bytes
     let page = ArtboardDoc.blank(mut e, move tree, base, size, d.scale)
+    // An HTML <base> tag may alter a child URL, not expand the board's trusted share.
+    page.net.allowed_share = d.net.allowed_share.clone()
     page.target = fragment_of(url)
     page.dark = d.is_dark(id)
     page.load(mut e)
@@ -347,7 +349,7 @@ fn FileNet.load_page(mut n: FileNet, url: str, room: Room) -> Option<(PageKind, 
         let _ = n.load(url)
         return .None
     }
-    let .Some(path) = path_of_url(url) else {
+    let .Some(path) = n.local_path(url) else {
         n.fail_with(url, "not a local file path: $url")
         return .None
     }
@@ -378,37 +380,18 @@ fn FileNet.load_page(mut n: FileNet, url: str, room: Room) -> Option<(PageKind, 
 
 priv fn is_sep(b: u8) -> bool { b == '/' || (std.os.target() is .Windows && b == '\\') }
 
-priv fn is_root_folder(folder: str) -> bool {
-    if folder == "/" { return true }
-    std.os.target() is .Windows && folder.len() == 3 && is_windows_drive_path(folder)
-}
-
-priv fn same_path_prefix(path: str, folder: str) -> bool {
-    if path.len() < folder.len() { return false }
-    if !(std.os.target() is .Windows) { return path.starts_with(folder) }
-    for i in 0..folder.len() {
-        let a = path.byte(i)
-        let b = folder.byte(i)
-        if is_sep(a) && is_sep(b) { continue }
-        if a != b {
-            let la = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
-            let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
-            if la != lb { return false }
-        }
-    }
-    true
-}
-
 priv fn is_inside(path: str, folder: str) -> bool {
     if folder == "" { return false }
-    if folder == "/" { return path.starts_with("/") }
-    if is_root_folder(folder) {
-        return path.len() > folder.len() && same_path_prefix(path, folder)
+    if std.os.target() is .Windows {
+        if !std.path.is_fully_qualified_win(folder) { return false }
+        return std.path.is_under_in(.Windows, path, folder)
     }
-    path.len() > folder.len() && same_path_prefix(path, folder) && is_sep(path.byte(folder.len()))
+    if folder == "/" { return path.starts_with("/") }
+    path.len() > folder.len() && path.starts_with(folder) && is_sep(path.byte(folder.len()))
 }
 
 priv fn parent_of(path: str) -> str {
+    if std.os.target() is .Windows { return std.path.parent_in(.Windows, path) ?? "" }
     let end = path.len()
     while end > 0 && is_sep(path.byte(end - 1)) {
         if end == 1 || (std.os.target() is .Windows && end == 3 && is_windows_drive_path(path)) { return "" }
@@ -436,7 +419,7 @@ priv fn real_folder(path: str) -> str needs { std.sys.Fs } {
 
 /// The folder for the frames of a page at `path`: the engine's when the page is in it, else its own.
 fn Engine.folder_for(e: Engine, path: Option<str>, base: str) -> str needs { std.sys.Fs } {
-    let file = path.clone() ?? (path_of_url(base) ?? "")
+    let file = path.clone() ?? (path_of_url_in(base, std.os.target() is .Windows, base_share(base)) ?? "")
     if file == "" { return "" }
     let own = real_folder(file)
     let folder: str = if e.folder == "" { "" } else { std.sys.Fs.resolve(e.folder) catch { _ => "" } }

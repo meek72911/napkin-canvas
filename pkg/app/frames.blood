@@ -84,7 +84,8 @@ pub fn Frames.keep_only(mut f: Frames, names: Vec<u32>) needs { gpu.Metal } { if
 /// is shown by `finish`.
 pub fn Frames.begin(mut f: Frames) -> Option<Frame> needs { mac.Sys, mac.Waker } {
     let asked = mac.now_ns()
-    let .Some(drawable) = mac.next_drawable() else { return .None }
+    let next = if std.os.target() is .Windows && f.is_by_cpu() { mac.next_cpu_drawable() } else { mac.next_drawable() }
+    let .Some(drawable) = next else { return .None }
     f.began_ns = mac.now_ns()
     f.waited_ns = f.began_ns - asked
     let scale = mac.scale_factor().to_f32()
@@ -96,11 +97,21 @@ pub fn Frames.begin(mut f: Frames) -> Option<Frame> needs { mac.Sys, mac.Waker }
 pub fn Frames.finish(mut f: Frames, move frame: Frame, ui: render.Ui) needs { Drawing } {
     let Frame { drawable, canvas } = move frame
     let p = canvas.finish()
-    let drawn = f.paint(mac.metal_device(), mac.metal_queue(), drawable.texture, drawable.width.to_i32(), drawable.height.to_i32(), p, ui.images)
+    // Calling metal_device/queue here would recreate the Windows swap chain just released
+    // by next_cpu_drawable, even though this frame is presented through the DIB.
+    let direct_cpu = std.os.target() is .Windows && f.is_by_cpu() && drawable.texture == 0
+    let device = if direct_cpu { 0 } else { mac.metal_device() }
+    let queue = if direct_cpu { 0 } else { mac.metal_queue() }
+    let drawn = f.paint(device, queue, drawable.texture, drawable.width.to_i32(), drawable.height.to_i32(), p, ui.images)
     f.drew_ns = mac.now_ns() - f.began_ns
     if drawn {
-        f.shown += 1
-        if !(std.os.target() is .Windows && drawable.texture == 0) { mac.present() }
+        if std.os.target() is .Windows {
+            let presented = if drawable.texture == 0 { 1 } else { mac.present_windows() }
+            if presented == 1 { f.shown += 1 } else if presented == 0 { mac.request_redraw() }
+        } else {
+            f.shown += 1
+            mac.present()
+        }
         return
     }
     mac.discard_drawable()

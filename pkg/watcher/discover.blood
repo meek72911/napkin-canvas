@@ -1088,19 +1088,24 @@ priv fn trim_quotes(s: str) -> str {
 
 /// Resolves a reference to a local filesystem path, or `.None` for remote/inline/fragment refs.
 priv fn resolve_local_ref(base: str, reference: str) -> Option<str> {
+    resolve_local_ref_in(base, reference, std.os.target() is .Windows)
+}
+
+/// Lexical resolver. The Windows branch refuses unsolicited shares, devices and streams before
+/// callers use the result in a watcher/stat/read. POSIX still permits literal backslashes.
+priv fn resolve_local_ref_in(base: str, reference: str, windows: bool) -> Option<str> {
     let raw: str = trim_unicode(decode_entities(trim_unicode(reference)))
     if raw.is_empty() || raw.starts_with("#") || raw.starts_with("//") { return .None }
     let is_file_url: bool = matches_ignore_case_at(raw, 0, "file:")
     let rest: str = raw.clone()
+    let host: str = ""
     if is_file_url {
         rest = cut(raw, 5, raw.len())
         if rest.starts_with("//") {
-            // Drop an optional host (`file://localhost/x`).
             let after: str = cut(rest, 2, rest.len())
-            rest = match find_byte(after, 0, '/') {
-                .Some(slash) => cut(after, slash, after.len()),
-                .None => "",
-            }
+            let .Some(slash) = find_byte(after, 0, '/') else { return .None }
+            host = cut(after, 0, slash)
+            rest = cut(after, slash, after.len())
         }
     } else if has_url_scheme(raw) {
         return .None
@@ -1108,15 +1113,31 @@ priv fn resolve_local_ref(base: str, reference: str) -> Option<str> {
     let end: u64 = 0
     while end < rest.len() && rest.byte(end) != '?' && rest.byte(end) != '#' { end += 1 }
     if end == 0 { return .None }
-    let decoded: str = percent_decode(cut(rest, 0, end))
-    if is_file_url && decoded.len() >= 4 && decoded.byte(0) == '/' && is_ascii_alpha(decoded.byte(1)) && decoded.byte(2) == ':' && decoded.byte(3) == '/' {
-        decoded = cut(decoded, 1, decoded.len())
+    let .Some(decoded_path) = percent_decode(cut(rest, 0, end)) else { return .None }
+    let decoded: str = decoded_path
+    if windows {
+        if is_file_url && decoded.contains("\\") { return .None }
+        if host != "" && (!host.eq_ignore_ascii_case("localhost") || !(decoded.len() >= 4 && decoded.byte(0) == '/' && is_ascii_alpha(decoded.byte(1)) && decoded.byte(2) == ':' && decoded.byte(3) == '/')) {
+            // Never strip a remote file URL's authority and mistake it for a local path.
+            if !decoded.starts_with("/") || decoded.starts_with("//") { return .None }
+            decoded = "//$host$decoded"
+            if !model.same_windows_share(base, decoded) { return .None }
+        } else if is_file_url {
+            if decoded.len() < 4 || decoded.byte(0) != '/' || !is_ascii_alpha(decoded.byte(1)) || decoded.byte(2) != ':' || decoded.byte(3) != '/' { return .None }
+            decoded = cut(decoded, 1, decoded.len())
+        }
+        let prefix = std.path.parse_win_prefix(std.bytes.of_str(decoded))
+        if prefix.kind is .Unc && !model.same_windows_share(base, decoded) { return .None }
+        if !(prefix.kind is .Unc || prefix.kind is .DriveAbs || prefix.kind is .Relative || prefix.kind is .Rooted) { return .None }
+        let tail = decoded[prefix.root_end..decoded.len()].clone().replace("\\", "/")
+        for part in tail.split("/") {
+            if !part.is_empty() && part != "." && part != ".." && !model.windows_component_ok(part) { return .None }
+        }
+        let path = std.path.normalize_in(.Windows, std.path.join_in(.Windows, base, decoded)).replace("\\", "/")
+        return .Some(path)
     }
-    if is_file_url || is_absolute_path(decoded) {
-        .Some(normalize_path(decoded))
-    } else {
-        .Some(normalize_path(join_path(base, decoded)))
-    }
+    if host != "" && !host.eq_ignore_ascii_case("localhost") { return .None }
+    if is_file_url || is_absolute_path(decoded) { .Some(normalize_path(decoded)) } else { .Some(normalize_path(join_path(base, decoded))) }
 }
 
 /// `scheme:` per RFC 3986 (letter, then letters/digits/`+`/`-`/`.`), at least two characters so
@@ -1131,25 +1152,28 @@ priv fn has_url_scheme(s: str) -> bool {
     true
 }
 
-priv fn percent_decode(s: str) -> str {
-    if !s.contains("%") { return s.clone() }
+priv fn percent_decode(s: str) -> Option<str> {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
     let i: u64 = 0
     while i < s.len() {
-        if s.byte(i) == '%' && i + 2 < s.len() && percent_byte(s.byte(i + 1), s.byte(i + 2)) is .Some(byte) {
+        let b = s.byte(i)
+        if b == '%' {
+            if i + 2 >= s.len() { return .None }
+            let .Some(byte) = percent_byte(s.byte(i + 1), s.byte(i + 2)) else { return .None }
+            if byte == 0 { return .None }
             out.push_byte(byte)
             i += 3
             continue
         }
-        out.push_byte(s.byte(i))
+        if b == 0 { return .None }
+        out.push_byte(b)
         i += 1
     }
-    std.text.from_utf8_lossy(out.view_of())
+    (try out.to_str()).ok()
 }
 
 priv fn percent_byte(high: u8, low: u8) -> Option<u8> {
     let .Some(l) = hex_value(low) else { return .None }
-    if high == '+' { return .Some(l.to_u8()) }
     let .Some(h) = hex_value(high) else { return .None }
     .Some((h * 16 + l).to_u8())
 }

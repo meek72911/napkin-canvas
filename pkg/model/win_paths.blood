@@ -1,0 +1,58 @@
+/// Windows filesystem path boundaries; independent of the current host for lexical tests.
+namespace model
+
+/// A real Win32 filename component; rejects DOS devices, streams and aliases to other names.
+/// This is a lexical screen, not a replacement for canonical filesystem containment checks.
+pub fn windows_component_ok(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.ends_with(".") || name.ends_with(" ") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b == '<' || b == '>' || b == ':' || b == '"' || b == '/' || b == '\\' || b == '|' || b == '?' || b == '*' { return false }
+    }
+    let dot = name.find(".") ?? name.len()
+    let stem = std.text.ascii_lower_str(name[..dot].trim())
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" || stem == "conin$" || stem == "conout$" || stem == "clock$" { return false }
+    for digit in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"] {
+        if stem == "com$digit" || stem == "lpt$digit" { return false }
+    }
+    true
+}
+
+/// Normalized non-device UNC volume, `//host/share`, never an incomplete or verbatim/device name.
+/// Case is preserved; callers may use ASCII-insensitive comparison for share identity.
+pub fn windows_share_root(path: str) -> Option<str> {
+    let bytes = std.bytes.of_str(path)
+    let w = std.path.parse_win_prefix(bytes)
+    if !(w.kind is .Unc) || !std.path.win_prefix_is_complete(bytes, w) { return .None }
+    let root = path[..w.prefix_end].clone().replace("\\", "/")
+    let parts = root.split("/")
+    if parts.len() != 4 || parts[0] != "" || parts[1] != "" || !windows_component_ok(parts[2]) || !windows_component_ok(parts[3]) { return .None }
+    // Host cannot contain URL delimiters or non-ASCII aliases. DNS names, IPv4 and NetBIOS only.
+    for i in 0..parts[2].len() {
+        let b = parts[2].byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_') { return .None }
+    }
+    .Some(root)
+}
+
+/// A file URL may only enter a Windows network volume when the selected board is already on
+/// that identical share. A local HTML file cannot initiate a silent SMB connection.
+pub fn same_windows_share(a: str, b: str) -> bool {
+    let .Some(left) = windows_share_root(a) else { return false }
+    let .Some(right) = windows_share_root(b) else { return false }
+    left.eq_ignore_ascii_case(right)
+}
+
+test "Windows names and network volume classification are lexical" {
+    for good in ["my slide.html", "日本語.css", "a%20b.svg", "deck#1", ".canvas-data", "my-file", "computer"] { assert windows_component_ok(good) }
+    for bad in ["", ".", "..", "CON", "nul.txt", "LPT9.html", "COM¹.pdf", "aux .txt", "file:stream", "board.json.", "board.json ", "x\\y", "x/y", "a\u{1}", "com1.hello"] { assert !windows_component_ok(bad) }
+    assert windows_share_root("\\\\server\\share\\board\\slide.html") == .Some("//server/share")
+    assert windows_share_root("//Server/Share") == .Some("//Server/Share")
+    assert windows_share_root("C:\\file").is_none()
+    assert windows_share_root("\\\\server").is_none()
+    assert windows_share_root("\\\\?\\UNC\\server\\share\\file").is_none()
+    assert windows_share_root("\\\\.\\PIPE\\name").is_none()
+    assert same_windows_share("\\\\SERVER\\Share\\board", "//server/share/asset")
+    assert !same_windows_share("//server/share", "//server/share2")
+    assert !same_windows_share("C:/local", "//server/share")
+}

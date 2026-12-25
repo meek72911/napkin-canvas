@@ -10,6 +10,7 @@ Package {
     }
     test_caps: [.Env]
     deps: [
+        Dep { name: "model" }
         Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
     ]
 }

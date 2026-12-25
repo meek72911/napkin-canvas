@@ -13,7 +13,11 @@ priv fn parts(path: str) -> Vec<str> {
     let out: Vec<str> = []
     let abs = false
     let rest: str = path.clone()
-    if is_drive_abs(path) {
+    if std.os.target() is .Windows && windows_share_root(path) is .Some(share) {
+        out.push(share.clone())
+        rest = path[share.len()..path.len()].clone().replace("\\", "/")
+        abs = true
+    } else if is_drive_abs(path) {
         let root: str = ""
         root.push_byte(path.byte(0))
         root.push(":/")
@@ -24,6 +28,7 @@ priv fn parts(path: str) -> Vec<str> {
         out.push("/")
         abs = true
     }
+    if std.os.target() is .Windows { rest = rest.replace("\\", "/") }
     let at: u64 = 0
     for piece in rest.split("/") {
         if piece.len() > 0 && (piece != "." || (at == 0 && !abs)) { out.push(piece.clone()) }
@@ -71,7 +76,7 @@ priv fn file_name_of(path: str) -> Option<str> {
     let all: Vec<str> = parts(path)
     if all.len() == 0 { return .None }
     let last: str = all[all.len() - 1].clone()
-    if last == "/" || is_drive_abs(last) || last == ".." || last == "." { .None } else { .Some(last) }
+    if last == "/" || is_drive_abs(last) || (std.os.target() is .Windows && windows_share_root(last).is_some()) || last == ".." || last == "." { .None } else { .Some(last) }
 }
 
 /// The file name without its last extension, or the whole path when it names no file.
@@ -90,7 +95,7 @@ priv fn file_stem(path: str) -> str {
 /// The folder `path` is in; `.None` when it has none to name.
 priv fn parent_of(path: str) -> Option<str> {
     let all: Vec<str> = parts(path)
-    if all.len() == 0 || (all.len() == 1 && (all[0] == "/" || is_drive_abs(all[0]))) { return .None }
+    if all.len() == 0 || (all.len() == 1 && (all[0] == "/" || is_drive_abs(all[0]) || (std.os.target() is .Windows && windows_share_root(all[0]).is_some()))) { return .None }
     let out: str = ""
     for i in 0..all.len() - 1 {
         if i > 0 && out != "/" && !out.ends_with(":/") { out.push("/") }

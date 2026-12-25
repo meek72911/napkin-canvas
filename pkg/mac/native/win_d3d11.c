@@ -2,6 +2,15 @@
 // Implements the exact 22-function mac.metal contract + swap chain presentation for win_host.c.
 // Compiled only on Windows; empty translation unit on macOS and Linux.
 #ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -61,6 +70,7 @@ typedef struct NkDevice {
     ID3D11Buffer *cb_dots;
     ID3D11Buffer *cb_offsets;
     uint64_t allocated_bytes;
+    int timing_active; // one timestamp-disjoint interval at a time, guarded by lock
 } NkDevice;
 
 typedef struct NkQueue {
@@ -91,6 +101,7 @@ typedef struct NkBuffer {
     NkDevice *dev;
     uint8_t *cpu_data;
     uint64_t size;
+    uint64_t accounted_bytes;
     ID3D11Buffer *gpu_buf;
     ID3D11ShaderResourceView *srv;
     int dirty;
@@ -115,8 +126,13 @@ typedef struct NkCommands {
     NkObj hdr;
     NkDevice *dev;
     uint32_t status; // 0 = recording/working, 1 = completed, 2 = failed
-    uint64_t start_ns;
-    uint64_t end_ns;
+    int submitted;
+    ID3D11Query *done;
+    ID3D11Query *disjoint;
+    ID3D11Query *start;
+    ID3D11Query *finish;
+    int timing_open;
+    uint64_t gpu_ns;
 } NkCommands;
 
 typedef struct NkPass {
@@ -140,6 +156,7 @@ static IDXGISwapChain1 *g_swapchain = NULL;
 static NkTexture *g_back_tex = NULL;
 static uint32_t g_sc_w = 0;
 static uint32_t g_sc_h = 0;
+static int g_present_failed = 0;
 
 extern uint64_t nk_win_now_ns(void);
 extern uint64_t nk_win_hwnd(void);
@@ -535,6 +552,12 @@ uint64_t nk_d3d_new_device(void) {
     d->cb_frame    = make_cbuffer(dev, 16);
     d->cb_dots     = make_cbuffer(dev, 64);
     d->cb_offsets  = make_cbuffer(dev, 32);
+    if (!d->rs_none || !d->ds_none || !d->samp_clamp || !d->samp_wrap ||
+        !d->samp_mirror || !d->samp_border || !d->cb_frame || !d->cb_dots ||
+        !d->cb_offsets) {
+        nk_d3d_free((uint64_t)(uintptr_t)d);
+        return 0;
+    }
     return (uint64_t)(uintptr_t)d;
 }
 
@@ -653,7 +676,8 @@ uint64_t nk_d3d_new_pipeline(uint64_t library, const char *vertex, const char *f
 
 uint64_t nk_d3d_new_buffer(uint64_t device, uint64_t bytes) {
     NkDevice *d = (NkDevice *)(uintptr_t)device;
-    if (!d || d->hdr.tag != NK_OBJ_DEVICE || bytes == 0) return 0;
+    // ByteWidth is UINT; reject rather than wrap or allocate an oversized CPU mirror.
+    if (!d || d->hdr.tag != NK_OBJ_DEVICE || bytes == 0 || bytes > UINT32_MAX - 15ULL) return 0;
     uint64_t aligned = (bytes + 15ULL) & ~15ULL;
     NkBuffer *b = (NkBuffer *)calloc(1, sizeof(NkBuffer));
     if (!b) return 0;
@@ -670,9 +694,11 @@ uint64_t nk_d3d_new_buffer(uint64_t device, uint64_t bytes) {
     D3D11_BUFFER_DESC bd;
     memset(&bd, 0, sizeof bd);
     bd.ByteWidth = (UINT)aligned;
-    bd.Usage = D3D11_USAGE_DYNAMIC;
+    // CPUAccessFlags and RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS are mutually
+    // exclusive. Keep our existing CPU mirror and upload via UpdateSubresource.
+    bd.Usage = D3D11_USAGE_DEFAULT;
     bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    bd.CPUAccessFlags = 0;
     bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
     if (FAILED(ID3D11Device_CreateBuffer(d->dev, &bd, NULL, &b->gpu_buf))) {
         nk_d3d_free((uint64_t)(uintptr_t)b);
@@ -691,6 +717,7 @@ uint64_t nk_d3d_new_buffer(uint64_t device, uint64_t bytes) {
     }
     b->dirty = 1;
     InterlockedAdd64((volatile LONG64 *)&d->allocated_bytes, (LONG64)aligned);
+    b->accounted_bytes = aligned;
     return (uint64_t)(uintptr_t)b;
 }
 
@@ -714,7 +741,7 @@ uint32_t nk_d3d_max_size(uint64_t device) {
 uint64_t nk_d3d_memory(uint64_t device) {
     NkDevice *d = (NkDevice *)(uintptr_t)device;
     if (!d || d->hdr.tag != NK_OBJ_DEVICE) return 0;
-    return d->allocated_bytes;
+    return (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&d->allocated_bytes, 0, 0);
 }
 
 uint64_t nk_d3d_new_texture(uint64_t device, uint32_t format, uint32_t w, uint32_t h, uint32_t mips, uint32_t target) {
@@ -768,7 +795,7 @@ uint32_t nk_d3d_write_texture(uint64_t texture, uint32_t x, uint32_t y, uint32_t
     NkTexture *t = (NkTexture *)(uintptr_t)texture;
     if (!t || t->hdr.tag != NK_OBJ_TEXTURE || !bytes) return 0;
     uint64_t each = bpp_of(t->format);
-    if (w == 0 || h == 0 || x + w > t->width || y + h > t->height || len < (uint64_t)w * (uint64_t)h * each) return 0;
+    if (w == 0 || h == 0 || x > t->width || y > t->height || w > t->width - x || h > t->height - y || len < (uint64_t)w * (uint64_t)h * each) return 0;
     D3D11_BOX box = { x, y, 0, x + w, y + h, 1 };
     EnterCriticalSection(&t->dev->lock);
     ID3D11DeviceContext_UpdateSubresource(t->dev->ctx, (ID3D11Resource *)t->tex, 0, &box, bytes, (UINT)(w * each), 0);
@@ -780,7 +807,7 @@ uint32_t nk_d3d_read_texture(uint64_t texture, uint32_t x, uint32_t y, uint32_t 
     NkTexture *t = (NkTexture *)(uintptr_t)texture;
     if (!t || t->hdr.tag != NK_OBJ_TEXTURE || !out) return 0;
     uint64_t each = bpp_of(t->format);
-    if (w == 0 || h == 0 || x + w > t->width || y + h > t->height || len < (uint64_t)w * (uint64_t)h * each) return 0;
+    if (w == 0 || h == 0 || x > t->width || y > t->height || w > t->width - x || h > t->height - y || len < (uint64_t)w * (uint64_t)h * each) return 0;
 
     D3D11_TEXTURE2D_DESC sd;
     memset(&sd, 0, sizeof sd);
@@ -822,7 +849,27 @@ uint64_t nk_d3d_new_commands(uint64_t queue) {
     c->hdr.refs = 1;
     c->dev = q->dev;
     nk_obj_retain(&q->dev->hdr);
-    c->start_ns = nk_win_now_ns();
+    D3D11_QUERY_DESC qd = { D3D11_QUERY_EVENT, 0 };
+    if (FAILED(ID3D11Device_CreateQuery(q->dev->dev, &qd, &c->done)) || !c->done) {
+        nk_d3d_free((uint64_t)(uintptr_t)c);
+        return 0;
+    }
+    // Optional hardware timing. One interval per device avoids nested disjoint queries
+    // when a worker generates mipmaps while the UI records a frame.
+    EnterCriticalSection(&c->dev->lock);
+    if (!c->dev->timing_active) {
+        D3D11_QUERY_DESC timestamp = { D3D11_QUERY_TIMESTAMP, 0 };
+        D3D11_QUERY_DESC disjoint = { D3D11_QUERY_TIMESTAMP_DISJOINT, 0 };
+        if (SUCCEEDED(ID3D11Device_CreateQuery(c->dev->dev, &disjoint, &c->disjoint)) && c->disjoint &&
+            SUCCEEDED(ID3D11Device_CreateQuery(c->dev->dev, &timestamp, &c->start)) && c->start &&
+            SUCCEEDED(ID3D11Device_CreateQuery(c->dev->dev, &timestamp, &c->finish)) && c->finish) {
+            c->timing_open = 1;
+            c->dev->timing_active = 1;
+            ID3D11DeviceContext_Begin(c->dev->ctx, (ID3D11Asynchronous *)c->disjoint);
+            ID3D11DeviceContext_End(c->dev->ctx, (ID3D11Asynchronous *)c->start);
+        }
+    }
+    LeaveCriticalSection(&c->dev->lock);
     return (uint64_t)(uintptr_t)c;
 }
 
@@ -888,12 +935,8 @@ void nk_d3d_buffer(uint64_t pass, uint64_t buffer, uint64_t at, uint32_t slot) {
     EnterCriticalSection(&p->cmds->dev->lock);
     ID3D11DeviceContext *ctx = p->cmds->dev->ctx;
     if (b->dirty) {
-        D3D11_MAPPED_SUBRESOURCE map;
-        if (SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)b->gpu_buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &map))) {
-            memcpy(map.pData, b->cpu_data, (size_t)b->size);
-            ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)b->gpu_buf, 0);
-            b->dirty = 0;
-        }
+        ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)b->gpu_buf, 0, NULL, b->cpu_data, 0, 0);
+        b->dirty = 0;
     }
     UINT srv_slot = slot - 1; // buffer(1..4) -> t0..t3
     ID3D11DeviceContext_VSSetShaderResources(ctx, srv_slot, 1, &b->srv);
@@ -985,23 +1028,59 @@ uint32_t nk_d3d_copy_whole(uint64_t commands, uint64_t from, uint64_t to) {
 
 void nk_d3d_commit(uint64_t commands) {
     NkCommands *c = (NkCommands *)(uintptr_t)commands;
-    if (!c || c->hdr.tag != NK_OBJ_COMMANDS) return;
+    if (!c || c->hdr.tag != NK_OBJ_COMMANDS || c->submitted || c->status != 0) return;
     EnterCriticalSection(&c->dev->lock);
     HRESULT hr = ID3D11Device_GetDeviceRemovedReason(c->dev->dev);
+    if (c->timing_open) {
+        if (SUCCEEDED(hr)) {
+            ID3D11DeviceContext_End(c->dev->ctx, (ID3D11Asynchronous *)c->finish);
+            ID3D11DeviceContext_End(c->dev->ctx, (ID3D11Asynchronous *)c->disjoint);
+        }
+        c->timing_open = 0;
+        c->dev->timing_active = 0;
+    }
     if (SUCCEEDED(hr)) {
-        ID3D11DeviceContext_Flush(c->dev->ctx);
-        c->status = 1;
+        // Flush only submits; completion must be observed through the event query.
+        ID3D11DeviceContext_End(c->dev->ctx, (ID3D11Asynchronous *)c->done);
+        c->submitted = 1;
     } else {
         c->status = 2;
     }
     LeaveCriticalSection(&c->dev->lock);
-    c->end_ns = nk_win_now_ns();
 }
 
 void nk_d3d_wait(uint64_t commands) {
     NkCommands *c = (NkCommands *)(uintptr_t)commands;
-    if (!c || c->hdr.tag != NK_OBJ_COMMANDS) return;
-    if (c->status == 0) nk_d3d_commit(commands);
+    if (!c || c->hdr.tag != NK_OBJ_COMMANDS || c->status != 0) return;
+    if (!c->submitted) nk_d3d_commit(commands);
+    const uint64_t begin = GetTickCount64();
+    while (c->status == 0) {
+        BOOL done = FALSE;
+        EnterCriticalSection(&c->dev->lock);
+        HRESULT hr = ID3D11DeviceContext_GetData(c->dev->ctx, (ID3D11Asynchronous *)c->done, &done, sizeof done, 0);
+        HRESULT removed = ID3D11Device_GetDeviceRemovedReason(c->dev->dev);
+        LeaveCriticalSection(&c->dev->lock);
+        if (FAILED(hr) || FAILED(removed) || GetTickCount64() - begin >= 5000ULL) {
+            c->status = 2;
+        } else if (hr == S_OK && done) {
+            c->status = 1;
+        } else {
+            Sleep(1);
+        }
+    }
+    if (c->status == 1 && c->disjoint && c->start && c->finish) {
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint;
+        UINT64 start = 0, finish = 0;
+        EnterCriticalSection(&c->dev->lock);
+        HRESULT hd = ID3D11DeviceContext_GetData(c->dev->ctx, (ID3D11Asynchronous *)c->disjoint, &disjoint, sizeof disjoint, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        HRESULT hs = ID3D11DeviceContext_GetData(c->dev->ctx, (ID3D11Asynchronous *)c->start, &start, sizeof start, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        HRESULT hf = ID3D11DeviceContext_GetData(c->dev->ctx, (ID3D11Asynchronous *)c->finish, &finish, sizeof finish, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        LeaveCriticalSection(&c->dev->lock);
+        if (hd == S_OK && hs == S_OK && hf == S_OK && !disjoint.Disjoint && disjoint.Frequency && finish >= start) {
+            double ns = (double)(finish - start) * 1e9 / (double)disjoint.Frequency;
+            if (ns >= 0.0 && ns < 1e12) c->gpu_ns = (uint64_t)ns;
+        }
+    }
 }
 
 uint32_t nk_d3d_state(uint64_t commands) {
@@ -1012,8 +1091,9 @@ uint32_t nk_d3d_state(uint64_t commands) {
 
 uint64_t nk_d3d_time_ns(uint64_t commands) {
     NkCommands *c = (NkCommands *)(uintptr_t)commands;
-    if (!c || c->hdr.tag != NK_OBJ_COMMANDS || c->end_ns < c->start_ns) return 0;
-    return c->end_ns - c->start_ns;
+    // 0 = not timed or disjoint. Never report the CPU submission duration as GPU time.
+    if (!c || c->hdr.tag != NK_OBJ_COMMANDS || c->status != 1) return 0;
+    return c->gpu_ns;
 }
 
 void nk_d3d_free(uint64_t handle) {
@@ -1071,7 +1151,7 @@ void nk_d3d_free(uint64_t handle) {
     }
     case NK_OBJ_BUFFER: {
         NkBuffer *b = (NkBuffer *)o;
-        InterlockedAdd64((volatile LONG64 *)&b->dev->allocated_bytes, -(LONG64)b->size);
+        InterlockedAdd64((volatile LONG64 *)&b->dev->allocated_bytes, -(LONG64)b->accounted_bytes);
         if (b->srv)     ID3D11ShaderResourceView_Release(b->srv);
         if (b->gpu_buf) ID3D11Buffer_Release(b->gpu_buf);
         free(b->cpu_data);
@@ -1093,6 +1173,18 @@ void nk_d3d_free(uint64_t handle) {
     }
     case NK_OBJ_COMMANDS: {
         NkCommands *c = (NkCommands *)o;
+        // A failed encoding path can free without commit. Close the optional
+        // interval so the next command may record its own timestamps.
+        if (c->timing_open) {
+            EnterCriticalSection(&c->dev->lock);
+            ID3D11DeviceContext_End(c->dev->ctx, (ID3D11Asynchronous *)c->disjoint);
+            c->dev->timing_active = 0;
+            LeaveCriticalSection(&c->dev->lock);
+        }
+        if (c->finish) ID3D11Query_Release(c->finish);
+        if (c->start) ID3D11Query_Release(c->start);
+        if (c->disjoint) ID3D11Query_Release(c->disjoint);
+        if (c->done) ID3D11Query_Release(c->done);
         nk_obj_release(&c->dev->hdr);
         free(c);
         break;
@@ -1120,7 +1212,8 @@ static void release_backbuffer(void) {
 
 static int ensure_swapchain(uint32_t w, uint32_t h) {
     HWND hwnd = (HWND)(uintptr_t)nk_win_hwnd();
-    if (!hwnd || w == 0 || h == 0) return 0;
+    if (!hwnd || w == 0 || h == 0 || g_present_failed) return 0;
+    if (g_win_dev && FAILED(ID3D11Device_GetDeviceRemovedReason(g_win_dev->dev))) return 0;
     if (!g_win_dev) {
         uint64_t dh = nk_d3d_new_device();
         if (!dh) return 0;
@@ -1176,6 +1269,11 @@ static int ensure_swapchain(uint32_t w, uint32_t h) {
             return 0;
         }
         NkTexture *t = (NkTexture *)calloc(1, sizeof(NkTexture));
+        if (!t) {
+            ID3D11RenderTargetView_Release(rtv);
+            ID3D11Texture2D_Release(bb);
+            return 0;
+        }
         t->hdr.tag = NK_OBJ_TEXTURE;
         t->hdr.refs = 1;
         t->dev = g_win_dev;
@@ -1217,14 +1315,29 @@ uint64_t nk_d3d_win_next_drawable(uint32_t *out_w, uint32_t *out_h) {
     return (uint64_t)(uintptr_t)g_back_tex;
 }
 
-void nk_d3d_win_present(void) {
-    if (g_swapchain) {
-        IDXGISwapChain1_Present(g_swapchain, 1, 0);
-    }
+int nk_d3d_win_present(void) {
+    if (!g_swapchain) return 0;
+    HRESULT hr = IDXGISwapChain1_Present(g_swapchain, 1, 0);
+    if (hr == S_OK) return 1;
+    if (SUCCEEDED(hr) || hr == DXGI_ERROR_WAS_STILL_DRAWING) return 2; // occluded/not displayed
+    // Keep borrowed device/queue handles valid until Frames releases its GPU.
+    // Refuse subsequent drawables so the Blood failure counter selects the DIB.
+    g_present_failed = 1;
+    return 0;
+}
+
+int nk_d3d_win_has_swapchain(void) {
+    return g_swapchain != NULL;
 }
 
 void nk_d3d_win_shutdown(void) {
     release_backbuffer();
+    if (g_win_dev && g_swapchain) {
+        EnterCriticalSection(&g_win_dev->lock);
+        ID3D11DeviceContext_ClearState(g_win_dev->ctx);
+        ID3D11DeviceContext_Flush(g_win_dev->ctx);
+        LeaveCriticalSection(&g_win_dev->lock);
+    }
     if (g_swapchain) {
         IDXGISwapChain1_Release(g_swapchain);
         g_swapchain = NULL;
@@ -1239,5 +1352,6 @@ void nk_d3d_win_shutdown(void) {
     }
     g_sc_w = 0;
     g_sc_h = 0;
+    g_present_failed = 0;
 }
 #endif

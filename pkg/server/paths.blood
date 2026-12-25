@@ -57,6 +57,7 @@ priv fn resolve_new_html_path(root: Root, raw: str) -> str needs { std.sys.Fs } 
         let .Some(inside) = below else { fail ServerError.bad_request("Artboard path $shown must be inside the project folder ${root.real}") }
         rel = inside
     }
+    if forbidden(rel, true) is .Some(why) { fail ServerError.bad_request("$why: $shown") }
     let target = join_path(root.real, rel)
     if !is_html(target) { fail ServerError.bad_request("Artboard path $shown must have an .html or .htm extension") }
     check_inside(target, root, "Artboard path $shown escapes the project folder")?

@@ -1,0 +1,13 @@
+namespace model
+test "Independent Windows path component cases" {
+    for good in ["Δ # %.png", "name with space.css", "conifer.txt", "COM10.txt", "x.y.z"] { assert windows_component_ok(good) }
+    for bad in ["file:ads", "conout$.txt", "PRN ", "a\u{0}", "COM².log", "LPT³", "x?y", "x|y", "x<y", "x>y", "AUX..."] { assert !windows_component_ok(bad) }
+    assert windows_share_root("//server/share/") == .Some("//server/share")
+    assert windows_share_root("//server/").is_none()
+    assert windows_share_root("//? /share").is_none()
+    assert windows_share_root("//server?query/share/file").is_none()
+    assert windows_share_root("//server@user/share/file").is_none()
+    assert !same_windows_share("//server/share2/f", "//server/share/f")
+    assert !same_windows_share("C:/dir/file", "//server/share/f")
+    assert same_windows_share("//SERVER/share/f", "//server/SHARE/other")
+}

@@ -68,3 +68,26 @@ test "file URLs handle Windows drives, POSIX paths and bad inputs" {
         assert path_of_url("file:///a/b%5Cc.html") == .Some("/a/b\\c.html")
     }
 }
+
+
+test "Windows UNC URLs require an explicitly selected matching share" {
+    let share: Option<str> = .Some("//SERVER/Shared Folder")
+    assert url_of_path_in("\\\\server\\Shared Folder\\a#%.png", true) == "file://server/Shared%20Folder/a%23%25.png"
+    assert url_of_path_in("//server/Shared Folder/日本語.png", true) == "file://server/Shared%20Folder/%E6%97%A5%E6%9C%AC%E8%AA%9E.png"
+    assert path_of_url_in("file://server/Shared%20Folder/%E6%97%A5%E6%9C%AC%E8%AA%9E.png", true, share) == .Some("\\\\server\\Shared Folder\\日本語.png")
+    assert path_of_url_in("file:///C:/%E6%97%A5%E6%9C%AC%E8%AA%9E.png", true, .None) == .Some("C:\\日本語.png")
+    assert path_of_url_in("file://server/Shared%20Folder/design/a%23.png?q=1#frag", true, share) == .Some("\\\\server\\Shared Folder\\design\\a#.png")
+    assert path_of_url_in("file://server/Shared%20Folder/a.png", true, .None).is_none()
+    assert path_of_url_in("file://server/Other/a.png", true, share).is_none()
+    assert path_of_url_in("file://evil/Shared%20Folder/a.png", true, share).is_none()
+    assert path_of_url_in("file://server/Shared%20Folder/a.png", false, share).is_none()
+    assert path_of_url_in("file://user@server/Shared%20Folder/a.png", true, share).is_none()
+    assert path_of_url_in("file://server:445/Shared%20Folder/a.png", true, share).is_none()
+    assert path_of_url_in("file:////server/Shared%20Folder/a.png", true, share).is_none()
+    assert path_of_url_in("file:///C:/foo%5cbar.png", true, .None).is_none()
+    assert path_of_url_in("file:///C:/foo.png%3Astream", true, .None).is_none()
+    assert path_of_url_in("file:///D:/bad%20", true, .None).is_none()
+    assert path_of_url_in("file:///C:/nul.svg", true, .None).is_none()
+    assert path_of_url_in("file:///C:/a%20b.png", true, .None) == .Some("C:\\a b.png")
+    assert path_of_url_in("file:///tmp/a%5Cb.png", false, .None) == .Some("/tmp/a\\b.png")
+}

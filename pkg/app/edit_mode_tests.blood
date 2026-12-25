@@ -399,12 +399,14 @@ test "source paths and font steps" {
     provide { std.sys.Host } {
         let base = deck_dir()
         let resolved = resolve_source_path("01-cover.html", base, "/nowhere") ?? ""
-        assert resolved == "$base/01-cover.html"
-        assert resolve_source_path("file://$resolved", "/", "/nowhere") == .Some(resolved.clone())
+        assert resolved == canonical(std.path.join_in(std.path.host_flavor(), base, "01-cover.html"))
+        assert resolve_source_path(doc.url_of_path(resolved), base, base) == .Some(resolved.clone())
+        assert resolve_source_path("file://untrusted.invalid/share/a.png", base, base).is_none()
+        assert resolve_source_path("file:///a%ZZ", base, base).is_none()
         assert resolve_source_path("https://example.com/a.png", base, "/nowhere").is_none()
         assert resolve_source_path("  ", base, "/nowhere").is_none()
 
-        assert resolve_source_path("~/deck/a.html", base, "/nowhere") == .Some("/nowhere/deck/a.html")
+        assert resolve_source_path("~/01-cover.html", base, base) == .Some(resolved.clone())
 
         assert parse_css_px("86px") == .Some(86.0)
         assert parse_css_px("1.5rem") == .Some(24.0)

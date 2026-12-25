@@ -327,6 +327,7 @@ pub fn new_board_problem(place: str, name: str) -> Option<str> needs { std.sys.F
     if wanted.contains("/") || wanted.contains(":") || wanted.contains("\0") {
         return .Some("A name cannot contain / or :")
     }
+    if std.os.target() is .Windows && !windows_component_ok(wanted) { return .Some("This name is not a valid Windows folder name.") }
     if wanted.starts_with(".") { return .Some("A name that starts with a dot would make a hidden folder.") }
     if wanted.len() > 200 { return .Some("That name is too long.") }
     if path_exists(std.path.join(place, wanted)) { return .Some("There is already a folder called ${wanted} here.") }

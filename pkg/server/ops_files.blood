@@ -96,18 +96,27 @@ priv fn projects_create(ctx: Ctx, input: Input) -> str needs { OpServices } fail
 // ----- files ----------------------------------------------------------------------------
 
 /// Why a project's own bookkeeping files are off limits; nothing for any other path.
-priv fn forbidden(rel: str, for_write: bool) -> Option<str> {
+priv fn forbidden_for(rel: str, for_write: bool, windows: bool) -> Option<str> {
     let parts = path_parts(rel)
-    let internal = parts[0] == ".canvas-data"
-    let is_board = parts[parts.len() - 1] == "board.json"
+    if parts.is_empty() { return .Some("A file name is required") }
+    if windows {
+        for part in parts { if !model.windows_component_ok(part) { return .Some("Invalid Windows file path component") } }
+    }
+    let keys = if windows { parts.map { part => lower(part) } } else { parts.clone() }
+    let internal = keys[0] == ".canvas-data"
+    let is_board = keys[keys.len() - 1] == "board.json"
     if for_write {
         if internal { return .Some("Writing inside .canvas-data/ is not allowed") }
         if is_board && parts.len() == 1 { return .Some("Writing board.json directly is not allowed") }
         return .None
     }
     if is_board { return .Some("Reading board.json directly is not allowed") }
-    if internal && (parts.len() < 2 || parts[1] != "fonts") { return .Some("Reading internal .canvas-data/ files is not allowed") }
+    if internal && (parts.len() < 2 || keys[1] != "fonts") { return .Some("Reading internal .canvas-data/ files is not allowed") }
     .None
+}
+
+priv fn forbidden(rel: str, for_write: bool) -> Option<str> {
+    forbidden_for(rel, for_write, std.os.target() is .Windows)
 }
 
 /// A file inside a project's folder.

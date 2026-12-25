@@ -152,7 +152,7 @@ fn ArtboardDoc.blank(mut e: Engine, move tree: dom.Tree, base: str, viewport: [u
         styles: css.Styles { entries: [], all: [], svg: [], calcs: [], matrices: [], urls: [] },
         layout: layout.Layout { boxes: [], text: [], of_node: [], width: 0.0, height: 0.0 },
         assets: vg.Assets { base: base.clone() },
-        net: FileNet {},
+        net: FileNet { allowed_share: base_share(base) },
         base: base.clone(),
         sheets: [],
         imports: Map.new(),

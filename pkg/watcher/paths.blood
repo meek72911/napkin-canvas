@@ -20,9 +20,13 @@ priv fn root_len(path: str) -> u64 {
     0
 }
 
-fn is_absolute_path(path: str) -> bool { root_len(path) > 0 }
+fn is_absolute_path(path: str) -> bool {
+    if std.os.target() is .Windows { return std.path.is_fully_qualified_win(path) }
+    root_len(path) > 0
+}
 
 fn join_path(base: str, child: str) -> str {
+    if std.os.target() is .Windows { return std.path.join_in(.Windows, base, child) }
     if is_absolute_path(child) || base.is_empty() { return child.clone() }
     let out: str = base.clone()
     if !is_sep_in(out, out.byte(out.len() - 1)) { out.push("/") }
@@ -32,6 +36,10 @@ fn join_path(base: str, child: str) -> str {
 
 /// Resolves `.` and `..` without touching the filesystem.
 fn normalize_path(path: str) -> str {
+    if std.os.target() is .Windows {
+        if path == "" { return "" }
+        return std.path.normalize_in(.Windows, path).replace("\\", "/")
+    }
     let rlen: u64 = root_len(path)
     let is_abs: bool = rlen > 0
     let body: str = cut(path, rlen, path.len())
@@ -62,6 +70,10 @@ fn normalize_path(path: str) -> str {
 
 /// Absolute, lexically normalized form of `path` (relative paths resolve against the cwd).
 fn absolute_normalized(path: str) -> str needs { std.sys.Fs } {
+    if std.os.target() is .Windows {
+        let resolved = std.sys.Fs.resolve(path) ?? ""
+        return if resolved == "" { path.clone() } else { normalize_path(resolved) }
+    }
     if is_absolute_path(path) { return normalize_path(path) }
     let cwd: str = std.sys.Fs.resolve(".") ?? ""
     normalize_path(join_path(cwd, path))
@@ -69,6 +81,7 @@ fn absolute_normalized(path: str) -> str needs { std.sys.Fs } {
 
 /// The directory part of `path`, or `""` when it has none.
 fn parent_path(path: str) -> str {
+    if std.os.target() is .Windows { return (std.path.parent_in(.Windows, path) ?? "").replace("\\", "/") }
     let rlen: u64 = root_len(path)
     let end: u64 = trimmed_len(path)
     if rlen > 0 && end <= rlen { return "" }
@@ -84,6 +97,7 @@ fn parent_path(path: str) -> str {
 
 /// The last component of `path`, or `""` when there is none (or it is `..`).
 fn file_name_of(path: str) -> str {
+    if std.os.target() is .Windows { return std.path.file_name_in(.Windows, path) ?? "" }
     let rlen: u64 = root_len(path)
     let end: u64 = trimmed_len(path)
     if rlen > 0 && end <= rlen { return "" }
@@ -128,6 +142,11 @@ fn file_stem_of(path: str) -> str {
 
 /// Component-wise prefix test: `/a/bc` does not start with `/a/b`.
 fn path_starts_with(path: str, prefix: str) -> bool {
+    if std.os.target() is .Windows {
+        let p = normalize_path(path)
+        let pre = normalize_path(prefix)
+        return p.eq_ignore_ascii_case(pre) || std.path.is_under_in(.Windows, p, pre)
+    }
     let p: str = if std.os.target() is .Windows || is_drive_abs(path) { path.replace("\\", "/") } else { path.clone() }
     let pre: str = if std.os.target() is .Windows || is_drive_abs(prefix) { prefix.replace("\\", "/") } else { prefix.clone() }
     if !p.starts_with(pre) { return false }
@@ -137,7 +156,10 @@ fn path_starts_with(path: str, prefix: str) -> bool {
 /// The components of `path` below `root`, or `.None` when `path` is not under it.
 fn components_below(root: str, path: str) -> Option<Vec<str>> {
     if !path_starts_with(path, root) { return .None }
-    let tail: str = cut(path, root.len(), path.len())
+    let start = if std.os.target() is .Windows { normalize_path(root).len() } else { root.len() }
+    let full = if std.os.target() is .Windows { normalize_path(path) } else { path.clone() }
+    if start > full.len() { return .None }
+    let tail: str = cut(full, start, full.len())
     let work: str = if std.os.target() is .Windows || is_drive_abs(path) { tail.replace("\\", "/") } else { tail }
     let parts: Vec<str> = []
     for part in work.split("/") {

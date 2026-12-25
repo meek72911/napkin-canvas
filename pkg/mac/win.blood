@@ -35,7 +35,8 @@ pub extern service WinHost {
     @target(os: "windows") fn d3d_win_device() -> u64 = "nk_d3d_win_device"
     @target(os: "windows") fn d3d_win_queue() -> u64 = "nk_d3d_win_queue"
     @target(os: "windows") fn d3d_win_next_drawable(mut w: u32, mut h: u32) -> u64 = "nk_d3d_win_next_drawable"
-    @target(os: "windows") fn d3d_win_present() = "nk_d3d_win_present"
+    @target(os: "windows") fn d3d_win_present() -> i32 = "nk_d3d_win_present"
+    @target(os: "windows") fn d3d_win_shutdown() = "nk_d3d_win_shutdown"
 }
 
 fn win_open(config: WindowConfig) needs { WinHost } fails { Error } {
