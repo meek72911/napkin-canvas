@@ -141,6 +141,46 @@ jobs:
           # Collect every package failure, without masking the CI failure.
           $PSNativeCommandUseErrorActionPreference = $false
           $failed = @()
+          # Prove the native runner's ACL mechanism independently of Blood's
+          # process launcher. Only this new synthetic fixture is modified.
+          try {
+            $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $env:NAPKIN_QA_WINDOWS_SID = $sid
+            $acl = Join-Path $env:SystemRoot 'System32\icacls.exe'
+            $probeRoot = Join-Path $env:RUNNER_TEMP 'napkin-acl-preflight'
+            New-Item -ItemType Directory -Path $probeRoot -ErrorAction Stop | Out-Null
+            $probe = Join-Path $probeRoot 'read-test.txt'
+            [IO.File]::WriteAllText($probe, 'synthetic')
+            & $acl $probe /deny ("*${sid}:(RD,WD,AD,DE)")
+            if ($LASTEXITCODE -ne 0) { throw 'icacls file deny failed' }
+            $denied = $false
+            try { [IO.File]::ReadAllText($probe) | Out-Null }
+            catch { $denied = $true }
+            finally {
+              & $acl $probe /remove:d ("*$sid")
+              if ($LASTEXITCODE -ne 0) { throw 'icacls file recovery failed' }
+            }
+            if (!$denied -or ([IO.File]::ReadAllText($probe) -ne 'synthetic')) { throw 'native file denial/recovery not proven' }
+            $dir = Join-Path $probeRoot 'write-test'
+            New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+            & $acl $dir /deny ("*${sid}:(WD,AD,DC)")
+            if ($LASTEXITCODE -ne 0) { throw 'icacls directory deny failed' }
+            $child = Join-Path $dir 'child.txt'
+            $denied = $false
+            try { [IO.File]::WriteAllText($child, 'synthetic') }
+            catch { $denied = $true }
+            finally {
+              & $acl $dir /remove:d ("*$sid")
+              if ($LASTEXITCODE -ne 0) { throw 'icacls directory recovery failed' }
+            }
+            if (!$denied -or (Test-Path -LiteralPath $child)) { throw 'native directory deny not proven' }
+            [IO.File]::WriteAllText($child, 'synthetic')
+            if ([IO.File]::ReadAllText($child) -ne 'synthetic') { throw 'native directory recovery not proven' }
+            Write-Host 'PASS native ACL fixture preflight (file read and directory create)'
+          } catch {
+            Write-Host "FAIL native ACL fixture preflight: $_"
+            $failed += 'windows-acl-preflight'
+          }
           foreach ($pkg in @('model','doc','src','watcher','server','mcp','mac','gpu','render','app','napkin')) {
             Write-Host "Testing pkg/$pkg"
             blood test "pkg/$pkg"

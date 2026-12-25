@@ -12,17 +12,21 @@ fn listed(folder: str, opens: u32) -> model.BoardRecord {
 
 test "a board is opened by name only when one board has it" {
     provide { std.sys.Host, std.sys.FsSys, Sys } {
-        let here = std.sys.cwd()?
+        let here = canonical(".")?
         let name = std.text.upper(file_name(here))
         let known: Vec<model.BoardRecord> = [listed(here, 1), listed("/nowhere/deck", 1)]
-        let .Some(found) = board_named(known, name)? else { fail failure("unexpected") }
+        let matched = board_named(known, name)?
+        assert matched.is_some()
+        let .Some(found) = matched else { return }
         assert found.folder == here
         // A board whose folder is gone, a name nobody has and a path are not names.
         for other in ["deck", "no-such-board", "some/deck", "../deck", "/deck"] { assert board_named(known, other)? is .None }
 
         // Two boards with one name: neither is guessed.
-        let parent = std.path.parent(here)?
-        let .Err(why) = (try board_named([listed(parent, 1), listed(parent, 1)], file_name(parent))) else { fail failure("unexpected") }
+        let parent = model.portable_path(std.path.parent_in(std.path.host_flavor(), here)?)
+        let duplicate = try board_named([listed(parent, 1), listed(parent, 1)], file_name(parent))
+        assert duplicate.is_err()
+        let .Err(why) = duplicate else { return }
         assert why.message.starts_with("2 boards are called")
         assert why.message.split("napkin open").len() == 3
     }

@@ -82,7 +82,7 @@ fn Play.act(p: Play, h: Harness, s: CanvasServer) needs { PlayServices } fails {
 }
 
 /// What a scenario may use. It runs beside the server, in a fork.
-bundle PlayServices = { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+bundle PlayServices = { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks }
 
 /// A running server and the folders it works on.
 struct Harness {
@@ -112,33 +112,43 @@ fn mode_of(path: str) -> u32 needs { std.sys.Fs } fails { Trouble } {
     (std.sys.Fs.stat(path) catch { e => fail Trouble { what: "$path: $e" } }).mode.to_u32() & 0o777
 }
 
-priv fn test_windows_access(file: str, mode: str) -> bool needs { std.sys.Process } {
+priv fn test_windows_access(file: str, mode: str) -> bool needs { std.sys.Process, std.sys.Env } {
     if std.os.target() is .Windows {
         // The test owns this freshly-created path. Deny only the CI user's
         // explicit read/write or directory-add rights, then remove that deny.
         // Do not require admin, change inheritance or touch other ACL entries.
-        let identity = std.sys.command("whoami.exe")
-        identity.args = ["/user", "/fo", "csv", "/nh"]
-        let output: str = try { std.sys.Process.run(identity)?.stdout.clone() } catch { _ => return false }
-        let fields = output.trim().split(",")
-        if fields.len() != 2 { return false }
-        let sid: str = fields[1].trim().replace("\"", "")
-        if !sid.starts_with("S-1-") { return false }
-        for b in std.bytes.of_str(sid[2..]) { if !(b == '-' || (b >= '0' && b <= '9')) { return false } }
-        let cmd = std.sys.command("icacls.exe")
+        let root: str = std.sys.Env.var("SystemRoot") ?? ""
+        if root.is_empty() { let _ = dbg("Windows ACL fixture: SystemRoot unavailable"); return false }
+        let sid: str = std.sys.Env.var("NAPKIN_QA_WINDOWS_SID") ?? ""
+        if sid.is_empty() {
+            let identity = std.sys.command("$root/System32/whoami.exe")
+            identity.args = ["/user", "/fo", "csv", "/nh"]
+            let output: str = try { std.sys.Process.run(identity)?.stdout.clone() } catch {
+                _ => { let _ = dbg("Windows ACL fixture: whoami process failed"); return false }
+            }
+            let fields = output.trim().split(",")
+            if fields.len() != 2 { let _ = dbg("Windows ACL fixture: unexpected whoami CSV columns"); return false }
+            sid = fields[1].trim().replace("\"", "")
+        }
+        if !sid.starts_with("S-1-") { let _ = dbg("Windows ACL fixture: invalid SID prefix"); return false }
+        for b in std.bytes.of_str(sid[2..]) { if !(b == '-' || (b >= '0' && b <= '9')) { let _ = dbg("Windows ACL fixture: invalid SID characters"); return false } }
+        let cmd = std.sys.command("$root/System32/icacls.exe")
         let native: str = file.replace("/", "\\")
         if mode == "000" {
             cmd.args = [native.clone(), "/deny", "*${sid}:(RD,WD,AD,DE)"]
         } else if mode == "644" {
             cmd.args = [native.clone(), "/remove:d", "*$sid"]
         } else { return false }
-        try { std.sys.Process.run(cmd)? } catch { _ => return false }
+        try { std.sys.Process.run(cmd)? } catch {
+            std.sys.Nonzero { output } => { let _ = dbg("Windows ACL fixture: icacls failed for $mode: ${output.stderr} ${output.stdout}"); return false },
+            _ => { let _ = dbg("Windows ACL fixture: cannot start icacls for $mode"); return false },
+        }
         return true
     }
     false
 }
 
-fn set_mode(path: str, mode: u32) needs { std.sys.Process } fails { Trouble } {
+fn set_mode(path: str, mode: u32) needs { std.sys.Process, std.sys.Env } fails { Trouble } {
     if std.os.target() is .Windows {
         if !(mode == 0 || mode == 0o644) || !test_windows_access(path, if mode == 0 { "000" } else { "644" }) {
             fail Trouble { what: "cannot change native test access for $path" }
