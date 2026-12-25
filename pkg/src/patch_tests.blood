@@ -445,25 +445,34 @@ priv fn set_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoEr
     std.sys.set_file_mode(fd, mode)?
 }
 
-test "write atomic follows a symlink, keeps permissions and reports a missing folder" {
+test "write atomic replaces a target and reports a missing folder (symlink and mode on POSIX)" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("blood-src-link")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let real: str = dir.join("real.html")?
         let link: str = dir.join("link.html")?
         std.sys.write_text(real, "old")?
-        set_mode(real, 0x1A0)?
-        std.sys.Fs.symlink(real, link)?
-        let _ = write_atomic(link, "new")?
+        // Windows link creation is ENOSYS in Blood 0.0.23; CI supplies a native
+        // link fixture separately. POSIX permission bits do not model Windows ACLs.
+        if !(std.os.target() is .Windows) {
+            set_mode(real, 0x1A0)?
+            std.sys.Fs.symlink(real, link)?
+            let _ = write_atomic(link, "new")?
+            assert std.sys.Fs.read_link(link)? == real
+            assert std.sys.Fs.stat(real)?.mode.to_u32() & 0x1FF == 0x1A0
+            assert std.sys.Fs.list(dir.path())?.len() == 2
+        } else {
+            let _ = write_atomic(real, "new")?
+            assert std.sys.Fs.list(dir.path())?.len() == 1
+        }
         assert std.sys.Fs.read_text(real)? == "new"
-        assert std.sys.Fs.read_link(link)? == real
-        assert std.sys.Fs.stat(real)?.mode.to_u32() & 0x1FF == 0x1A0
-        assert std.sys.Fs.list(dir.path())?.len() == 2
 
         let lost = try write_atomic(dir.join("no/such.html")?, "x")
         assert lost is .Err(.Io(_))
-        if lost is .Err(e) {
-            assert "$e" == "I/O error: No such file or directory (os error 2)"
+        if std.os.target() is .Windows {
+            if lost is .Err(.Io(e)) { assert e.kind is .NotFound }
+        } else {
+            if lost is .Err(e) { assert "$e" == "I/O error: No such file or directory (os error 2)" }
         }
     }
 }

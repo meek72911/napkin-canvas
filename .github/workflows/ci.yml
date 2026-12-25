@@ -136,25 +136,38 @@ jobs:
       - run: blood pkg fetch
       - run: blood check
       - name: Package tests
+        id: package_tests
         run: |
-          $PSNativeCommandUseErrorActionPreference = $true
+          # Collect every package failure, without masking the CI failure.
+          $PSNativeCommandUseErrorActionPreference = $false
+          $failed = @()
           foreach ($pkg in @('model','doc','src','watcher','server','mcp','mac','gpu','render','app','napkin')) {
+            Write-Host "Testing pkg/$pkg"
             blood test "pkg/$pkg"
-            if ($LASTEXITCODE -ne 0) { throw "Blood package tests failed: $pkg" }
+            if ($LASTEXITCODE -ne 0) { $failed += $pkg }
           }
+          if ($failed.Count -ne 0) { throw "Blood package tests failed: $($failed -join ', ')" }
+      # Still gather executable and GUI evidence if a package test fails. A
+      # failed test step keeps the job failed; these steps do not waive it.
       - name: Release build
+        id: release_build
+        if: ${{ !cancelled() && (steps.package_tests.outcome == 'success' || steps.package_tests.outcome == 'failure') }}
         run: |
           New-Item -ItemType Directory -Path target/release -Force | Out-Null
           blood build --release pkg/napkin -o target/release/napkin.exe
           if ($LASTEXITCODE -ne 0) { throw "Blood release build failed" }
       - uses: actions/setup-python@v5
+        id: setup_python
+        if: ${{ !cancelled() && steps.release_build.outcome == 'success' }}
         with:
           python-version: '3.12'
       - name: Isolated native CLI, MCP and GUI acceptance
+        if: ${{ !cancelled() && steps.release_build.outcome == 'success' && steps.setup_python.outcome == 'success' }}
         run: |
           python tools/windows_acceptance.py --binary target/release/napkin.exe --out "$env:RUNNER_TEMP/napkin-windows-qa" --gui --require-d3d
           if ($LASTEXITCODE -ne 0) { throw "Windows acceptance failed; inspect uploaded receipts" }
       - name: Portable ZIP and isolated install/rollback verification
+        if: ${{ !cancelled() && steps.release_build.outcome == 'success' }}
         run: |
           $ErrorActionPreference = 'Stop'
           & ./scripts/package-windows.ps1 -Version qa -SkipBuild
@@ -164,6 +177,7 @@ jobs:
           $install = Join-Path $env:RUNNER_TEMP 'napkin-install-test'
           $exe = Join-Path $install 'napkin.exe'
           $prev = Join-Path $install 'napkin.exe.prev'
+          New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'napkin-windows-qa') -Force | Out-Null
           $receipt = Join-Path $env:RUNNER_TEMP 'napkin-windows-qa/packaging.json'
           & ./scripts/install-windows.ps1 -Action install -ZipPath $zip -ExpectedSha256 $sha -InstallDir $install -NoPathUpdate
           if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $exeHash) { throw 'Installed executable differs' }
@@ -188,5 +202,12 @@ jobs:
         if: always()
         with:
           name: windows-x64-acceptance
-          path: ${{ runner.temp }}/napkin-windows-qa
+          # Publish only synthetic acceptance outputs, not the isolated HOME,
+          # command logs, or the reparse-point test directory.
+          path: |
+            ${{ runner.temp }}/napkin-windows-qa/report.json
+            ${{ runner.temp }}/napkin-windows-qa/packaging.json
+            ${{ runner.temp }}/napkin-windows-qa/*.png
+            ${{ runner.temp }}/napkin-windows-qa/*.pdf
+            ${{ runner.temp }}/napkin-windows-qa/*.zip
           if-no-files-found: warn

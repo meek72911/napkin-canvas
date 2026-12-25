@@ -159,6 +159,55 @@ class Runner:
         n=len(re.findall(rb"/Type\s*/Page\b",b))
         assert n==3,("page count",n)
         return dict(bytes=len(b),pages=n,sha256=sha(b),**m)
+    def reparse_fixture(self, kind):
+        # Explicitly selected synthetic files only. Outside is a sibling of the board,
+        # not a user directory. Windows Blood .23 can't CREATE symlinks itself;
+        # use the real host filesystem and require successful reparse creation.
+        root=self.out/("qa-reparse-"+kind)
+        board=root/"board"; board.mkdir(parents=True)
+        outside=root/"outside"; outside.mkdir()
+        secret=outside/"secret.html"
+        original=b"<!doctype html><h1 id=title>Synthetic outside fixture</h1>"
+        secret.write_bytes(original)
+        page=board/"page.html"
+        if kind=="junction":
+            link=board/"outside-link"
+            env=dict(self.env,NAPKIN_QA_LINK=str(link),NAPKIN_QA_TARGET=str(outside))
+            cmd=["pwsh","-NoProfile","-NonInteractive","-Command",
+                 "New-Item -ItemType Junction -Path $env:NAPKIN_QA_LINK -Target $env:NAPKIN_QA_TARGET -ErrorAction Stop | Out-Null"]
+            subprocess.run(cmd,env=env,check=True,capture_output=True,timeout=30)
+            assert link.is_junction() and link.resolve()==outside.resolve(),"junction not created"
+            framed="outside-link/secret.html"
+        elif kind=="file-symlink":
+            link=board/"outside-link.html"
+            # If the runner lacks symlink privilege, report FAIL rather than quietly
+            # downgrading the security proof to non-symlink lexical checks.
+            os.symlink(secret,link,target_is_directory=False)
+            assert link.is_symlink() and link.resolve()==secret.resolve(),"file symlink not created"
+            framed=link.name
+        else:raise ValueError(kind)
+        page.write_text('<!doctype html><h1 id=title>Inside fixture</h1><iframe src="'+framed+'"></iframe><iframe src="'+secret.as_uri()+'"></iframe>',encoding="utf8",newline="\n")
+        stdout,_=self.call("inspect",page,"--selector","#title",cwd=board)
+        obj=json.loads(stdout)
+        failures=obj["netFailures"]
+        assert len(failures)==2 and all("only files in the folder" in x["reason"] for x in failures),failures
+        assert secret.read_bytes()==original,"inspect mutated outside fixture"
+        proof={"reparse_created":kind,"canonical_outside_refused":len(failures)}
+        if kind=="junction":
+            # Directory junctions must not become additional watched/discovered artboards.
+            pdf=self.out/"junction-discovery.pdf"
+            self.call("pdf",board,"-o",pdf,cwd=board)
+            pages=len(re.findall(rb"/Type\s*/Page\b",pdf.read_bytes()))
+            assert pages==1,("directory junction traversed",pages)
+            proof["discovered_pdf_pages"]=pages
+        else:
+            # A file symlink is deliberately selected by the caller: the documented
+            # atomic writer replaces its target, not the symlink itself.
+            self.call("patch",link,"--selector","#title","--text","Synthetic edited target",cwd=board)
+            expected=original.replace(b"Synthetic outside fixture",b"Synthetic edited target")
+            assert link.is_symlink() and link.resolve()==secret.resolve() and secret.read_bytes()==expected
+            proof["atomic_selected_link_target_replaced"]=True
+        return proof
     def benchmark(self,rounds):
         values=[];peaks=[];shas=set()
         for i in range(rounds):
@@ -395,6 +444,12 @@ def main():
     r.test("pdf_three_pages",r.pdf)
     r.test("repeat_process_benchmark",lambda:r.benchmark(a.rounds))
     r.test("loopback_server_and_mcp",lambda:r.server_mcp(a.rounds))
+    if sys.platform=="win32":
+        r.test("native_directory_junction_boundary",lambda:r.reparse_fixture("junction"))
+        r.test("native_file_symlink_boundary_and_atomic_write",lambda:r.reparse_fixture("file-symlink"))
+    else:
+        for name in ("native_directory_junction_boundary","native_file_symlink_boundary_and_atomic_write"):
+            r.report["tests"][name]={"status":"SKIP","why":"not Windows; native Windows reparse point proof required"}
     if a.gui:
         for mode in ("default","cpu","refuse"):
             r.test("native_gui_"+mode,lambda mode=mode:r.gui(mode,a.gui_count,a.require_d3d))

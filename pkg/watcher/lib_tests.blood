@@ -176,15 +176,20 @@ test "discovery respects depth, hidden and ignored directories" {
     }
 }
 
-test "symlinked artboards are discovered, symlinked directories are not followed" {
+test "artboards are discovered within the deck (symlink fixtures on POSIX)" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         std.r#test.with_temp_dir("watch-links", { dir: str =>
             let root: str = temp_root(dir)?
             let deck: str = join_path(root, "deck")
             write(join_path(root, "outside/real.html"), "<title>Linked</title>")?
             std.sys.Fs.make_dir_all(deck)?
-            std.sys.Fs.symlink(join_path(root, "outside/real.html"), join_path(deck, "linked.html"))?
-            std.sys.Fs.symlink(join_path(root, "outside"), join_path(deck, "folder"))?
+            if !(std.os.target() is .Windows) {
+                std.sys.Fs.symlink(join_path(root, "outside/real.html"), join_path(deck, "linked.html"))?
+                std.sys.Fs.symlink(join_path(root, "outside"), join_path(deck, "folder"))?
+            } else {
+                // Native Windows links are exercised by the CI reparse fixture.
+                write(join_path(deck, "linked.html"), "<title>Linked</title>")?
+            }
             let boards = discover_artboards(deck)?
             assert summary(boards) == ["1:linked.html"]
             assert boards[0].title == "Linked"
@@ -229,26 +234,28 @@ test "titles and viewports are extracted" {
 
 test "linked assets cover HTML and CSS references" {
     let html: str = "<!doctype html>\n<html><head>\n  <link rel=\"stylesheet\" href=\"../tokens.css?v=3\">\n  <link rel=\"icon\" href=\"https://cdn.example.com/favicon.ico\">\n  <link rel=\"preload\" href=\"//cdn.example.com/font.woff2\">\n  <style>\n    @import url(\"./theme.css\");\n    @import 'print.css' print;\n    .hero { background: url(img/hero%20shot.png) no-repeat; }\n    .x { background: url(data:image/png;base64,AAAA); }\n  </style>\n  <!-- <img src=\"commented-out.png\"> -->\n  <script>const s = \"<img src='in-script.png'>\";</script>\n</head><body style=\"background-image: url('bg.svg#frag')\">\n  <img src=\"./img/logo.svg\" srcset=\"img/logo@2x.png 2x, img/logo@3x.png 3x\">\n  <img src=unquoted.png alt=x>\n  <svg><use href=\"#local-symbol\"/><use xlink:href=\"sprite.svg#icon\"/></svg>\n  <a href=\"02.html\">next</a>\n  <img src=\"/abs/shared.png\"><img src=\"file:///opt/brand/mark.png\">\n  <img src=\"mailto:x@y.z\"><img src=\"./img/logo.svg\">\n</body></html>"
-    assert extract_linked_assets("/deck/slides/01.html", html) == [
-        "/deck/tokens.css",
-        "/deck/slides/theme.css",
-        "/deck/slides/print.css",
-        "/deck/slides/img/hero shot.png",
-        "/deck/slides/bg.svg",
-        "/deck/slides/img/logo.svg",
-        "/deck/slides/img/logo@2x.png",
-        "/deck/slides/img/logo@3x.png",
-        "/deck/slides/unquoted.png",
-        "/deck/slides/sprite.svg",
-        "/abs/shared.png",
-        "/opt/brand/mark.png",
+    let drive: str = if std.os.target() is .Windows { "C:" } else { "" }
+    let platform_html: str = if std.os.target() is .Windows { html.replace("file:///opt/", "file:///C:/opt/") } else { html.clone() }
+    assert extract_linked_assets("$drive/deck/slides/01.html", platform_html) == [
+        "$drive/deck/tokens.css",
+        "$drive/deck/slides/theme.css",
+        "$drive/deck/slides/print.css",
+        "$drive/deck/slides/img/hero shot.png",
+        "$drive/deck/slides/bg.svg",
+        "$drive/deck/slides/img/logo.svg",
+        "$drive/deck/slides/img/logo@2x.png",
+        "$drive/deck/slides/img/logo@3x.png",
+        "$drive/deck/slides/unquoted.png",
+        "$drive/deck/slides/sprite.svg",
+        "$drive/abs/shared.png",
+        "$drive/opt/brand/mark.png",
     ]
 
     let css: str = "@import url(fonts.css);\n@font-face { src: url('../fonts/Inter.woff2') }\n/* url(ignored.png) */ .a { background: url(\"bg.png\") }"
-    assert extract_css_assets("/deck/css/tokens.css", css) == [
-        "/deck/css/fonts.css",
-        "/deck/fonts/Inter.woff2",
-        "/deck/css/bg.png",
+    assert extract_css_assets("$drive/deck/css/tokens.css", css) == [
+        "$drive/deck/css/fonts.css",
+        "$drive/deck/fonts/Inter.woff2",
+        "$drive/deck/css/bg.png",
     ]
 }
 

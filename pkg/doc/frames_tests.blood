@@ -69,10 +69,20 @@ test "frames show files of the board's folder and nothing else" {
             put("$root/deck/sub/kid.css", ".k{width:77px}")?
             put("$root/deck/top.html", "<p class=t style='width:5px'>top")?
             put("$root/deck/notes.txt", "notes")?
-            std.sys.Fs.symlink("$root/out/secret.html", "$root/deck/link.html")?
-            std.sys.Fs.symlink("$root/out", "$root/deck/folder")?
+            // Blood 0.0.23 does not create native Windows links (ENOSYS). Windows CI
+            // creates and exercises real reparse points in its acceptance fixture instead.
+            if !(std.os.target() is .Windows) {
+                std.sys.Fs.symlink("$root/out/secret.html", "$root/deck/link.html")?
+                std.sys.Fs.symlink("$root/out", "$root/deck/folder")?
+            }
             let frames = ""
-            for (id, src) in [("kid", "sub/kid.html"), ("abs", "file://$root/out/secret.html"), ("up", "../out/secret.html"), ("link", "link.html"), ("dir", "folder/secret.html"), ("none", "folder/none.html"), ("txt", "notes.txt"), ("net", "https://example.com/"), ("enc", "%2e%2e/out/secret.html")] {
+            let outside: str = url_of_path("$root/out/secret.html")
+            // Windows uses three equivalent outside-folder paths (including
+            // missing files); real symlinks/junctions are verified by native CI.
+            let link_ref: str = if std.os.target() is .Windows { "../out/missing-link.html" } else { "link.html" }
+            let dir_ref: str = if std.os.target() is .Windows { "../out/secret.html?outside" } else { "folder/secret.html" }
+            let none_ref: str = if std.os.target() is .Windows { "../out/folder/none.html" } else { "folder/none.html" }
+            for (id, src) in [("kid", "sub/kid.html"), ("abs", outside), ("up", "../out/secret.html"), ("link", link_ref), ("dir", dir_ref), ("none", none_ref), ("txt", "notes.txt"), ("net", "https://example.com/"), ("enc", "%2e%2e/out/secret.html")] {
                 frames.push("<iframe id=$id src='$src'></iframe>")
             }
             put("$root/deck/a.html", frames)?
@@ -89,7 +99,8 @@ test "frames show files of the board's folder and nothing else" {
             assert !d.depends_on("$root/out/secret.html")
             d.free()
             // `<base>` moves URLs, not the folder.
-            put("$root/deck/b.html", "<base href='file://$root/out/'><iframe id=x src='secret.html'></iframe>")?
+            let outside_dir: str = url_of_path("$root/out/")
+            put("$root/deck/b.html", "<base href='$outside_dir'><iframe id=x src='secret.html'></iframe>")?
             let b = ArtboardDoc.from_file(mut e, "$root/deck/b.html", [900, 900], 1.0)?
             assert b.frames.is_empty() && refused(b, "only files in the folder") == 1
             b.free()
