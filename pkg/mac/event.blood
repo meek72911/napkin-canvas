@@ -67,6 +67,7 @@ pub enum Event {
     PointerMoved { x: f64, y: f64 },
     PointerEntered { x: f64, y: f64 },
     PointerLeft { x: f64, y: f64 },
+    PointerCancelled,
     PointerButton {
         state: ElementState,
         button: MouseButton,

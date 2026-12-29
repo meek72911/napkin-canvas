@@ -1126,3 +1126,49 @@ test "artboard header is selectable and delete cancels active drag" {
         assert !history.can_undo()
     }
 }
+
+test "Tab reaches obscured and offscreen cards in both directions without changing history" {
+    provide { std.sys.Host } {
+        let board = with_cards([card("under", .Text, 80.0, 90.0, 100.0, 80.0), card("over", .Note, 80.0, 90.0, 100.0, 80.0), artboard("far", 4000.0, 1300.0)])
+        let history = new_history()
+        let it = identity()
+        assert key(mut it, "Tab", false, false, mut board, mut history) == [.SyncSelectionToServer]
+        assert it.selected_cards == ["under"]
+        assert key(mut it, "Enter", false, false, mut board, mut history) == [.BeginCardTextEdit("under")]
+        assert key(mut it, "Tab", false, false, mut board, mut history).is_empty()
+        assert it.selected_cards == ["under"]
+        let _ = key(mut it, "Escape", false, false, mut board, mut history)
+        let _ = key(mut it, "Tab", false, true, mut board, mut history)
+        assert it.selected_cards == ["far"] && it.camera.x < -3000.0
+        let _ = key(mut it, "Enter", false, false, mut board, mut history)
+        assert it.active_artboard_id == .Some("far")
+        assert key(mut it, "Tab", false, true, mut board, mut history).is_empty()
+        let _ = key(mut it, "Escape", false, false, mut board, mut history)
+        let _ = key(mut it, "Tab", false, false, mut board, mut history)
+        let _ = key(mut it, "Tab", false, false, mut board, mut history)
+        assert it.selected_cards == ["over"]
+        assert key(mut it, "Enter", false, false, mut board, mut history) == [.BeginCardTextEdit("over")]
+        assert history.undo_len() == 0
+    }
+}
+
+test "losing capture cancels pending placement and movement but leaves typing open" {
+    provide { std.sys.Host } {
+        let board = with_cards([card("a", .Note, 0.0, 0.0, 100.0, 80.0)])
+        let history = new_history()
+        let it = identity()
+        let _ = it.on_pointer_down(pt(50.0, 40.0), mut board, mut history)
+        let _ = it.on_pointer_move(pt(150.0, 140.0), mut board)
+        assert board.cards[0].x == 100.0
+        let _ = it.cancel_pointer(mut board)
+        assert board.cards[0].x == 0.0 && it.drag.is_none()
+        let _ = it.set_tool(.Note)
+        let _ = it.on_pointer_down(pt(500.0, 400.0), mut board, mut history)
+        let _ = it.cancel_pointer(mut board)
+        assert it.on_pointer_up(pt(500.0, 400.0), mut board, mut history).is_empty()
+        assert board.cards.len() == 1 && history.undo_len() == 0
+        it.editing_card = .Some("a")
+        let _ = it.cancel_pointer(mut board)
+        assert it.editing_card == .Some("a")
+    }
+}

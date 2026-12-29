@@ -570,3 +570,11 @@ test "the board's helpers" {
         ui.free()
     }
 }
+
+
+test "scene and image preparation share conservative artboard bounds" {
+    let seen = visible_world_rect(at_camera(0.0, 0.0, 0.5), (640.0, 360.0))
+    assert card_on_screen(seen, 0.5, at_rect(.Artboard, "header", 0.0, 756.0, 200.0, 100.0))
+    assert card_on_screen(seen, 0.5, at_rect(.Artboard, "shadow", -210.0, 10.0, 200.0, 100.0))
+    assert !card_on_screen(seen, 0.5, at_rect(.Artboard, "outside", 1400.0, 0.0, 200.0, 100.0))
+}

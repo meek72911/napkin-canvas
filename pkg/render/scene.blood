@@ -340,7 +340,7 @@ priv fn draw_world(f: SceneFrame, mut c: gfx.Canvas, mut ui: Ui) needs { sk.Lib 
     let visible: Vec<u64> = []
     let artboards: u64 = 0
     for i in 0..cards.len() {
-        if !card_on_screen(f, cards[i]) { continue }
+        if !card_on_screen(f.view_rect, f.cam.z, cards[i]) { continue }
         visible.push(i)
         if cards[i].kind is .Artboard { artboards += 1 }
     }
@@ -383,17 +383,17 @@ priv fn draw_world(f: SceneFrame, mut c: gfx.Canvas, mut ui: Ui) needs { sk.Lib 
 priv fn is_filled(card: model.Card) -> bool { card.fill is .Some(on) && on }
 
 /// Is the card (with room for its header, tab, caption and shadow) anywhere on screen?
-priv fn card_on_screen(f: SceneFrame, card: model.Card) -> bool {
+pub fn card_on_screen(seen: model.Rect, zoom: f64, card: model.Card) -> bool {
     if !(card.x.is_finite() && card.y.is_finite() && card.w.is_finite() && card.h.is_finite()) { return false }
-    let pad: f64 = 48.0 / f.cam.z
-    let lift: f64 = if card.kind is .Area { model.AREA_TAB * std.f64.max(0.8 / f.cam.z, 1.0) } else { 0.0 }
+    let pad: f64 = 48.0 / model.clamp_zoom(zoom)
+    let lift: f64 = if card.kind is .Area { model.AREA_TAB * std.f64.max(0.8 / model.clamp_zoom(zoom), 1.0) } else { 0.0 }
     let grown: model.Rect = model.Rect.new(
         card.x - pad,
         card.y - pad - lift,
         std.f64.max(card.w, 0.0) + pad * 2.0,
         std.f64.max(card.h, 0.0) + pad * 2.0 + lift + 24.0,
     )
-    model.intersects(grown, f.view_rect)
+    model.intersects(grown, seen)
 }
 
 /// Whether text of `size` world units would be at least `min_px` tall on screen.
@@ -635,7 +635,7 @@ priv fn draw_unrendered(f: SceneFrame, mut c: gfx.Canvas, mut ui: Ui, card: mode
 /// screen space so it stays 11.5 px at every zoom.
 priv fn draw_artboard_header(f: SceneFrame, mut c: gfx.Canvas, mut ui: Ui, card: model.Card) needs { sk.Lib } {
     let sr: SkRect = SkRect.of(world_to_screen_rect(f.cam, card.rect()))
-    if sr.width() < 56.0 || sr.b < -24.0 || sr.t > f.s.viewport.1 + 24.0 { return }
+    if sr.width() < 56.0 || sr.t < -24.0 || sr.t > f.s.viewport.1 + 24.0 || sr.r < -24.0 || sr.l > f.s.viewport.0 + 24.0 { return }
     let theme: Theme = f.theme
     let font: sk.Font = ui_font(ui, 11.5, .Medium)
     let mono: sk.Font = mono_font(ui, 10.0)

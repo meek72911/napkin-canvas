@@ -1098,6 +1098,17 @@ priv fn cancel_drag(mut it: CanvasInteraction, mut board: model.Board) {
     it.hovered_card = .None
 }
 
+/// Roll back only the active gesture. Leave text and selection alone on a focus change.
+fn CanvasInteraction.cancel_pointer(mut it: CanvasInteraction, mut board: model.Board) -> Vec<AppCommand> {
+    let before = selection_signature(it)
+    let cmds: Vec<AppCommand> = []
+    if it.drag.is_some() || it.press.is_some() { cancel_drag(mut it, mut board) }
+    it.last_click = .None
+    it.velocity = model.Point.default()
+    finish(it, mut cmds, before)
+    cmds
+}
+
 // Keyboard.
 
 /// A key press with its modifiers. `key` is a character (`v`, `!`, Cyrillic `м`) or a named key
@@ -1194,7 +1205,9 @@ priv fn plain_key(
         it.fit_selection(board, viewport)
     } else if shift && k == "0" {
         it.reset_zoom(board, viewport)
-    } else if k == "enter" {
+    } else if k == "tab" && it.active_artboard_id.is_none() && it.press.is_none() && it.drag.is_none() {
+        cycle_card(mut it, board, viewport, shift)
+    } else if k == "enter" && it.press.is_none() && it.drag.is_none() {
         enter_key(mut it, board, mut cmds)
     } else if k == "delete" || k == "backspace" {
         delete_selection(mut it, mut board, mut history, mut cmds)
@@ -1244,6 +1257,28 @@ priv fn escape(mut it: CanvasInteraction, mut board: model.Board, discard: bool,
     }
 }
 
+/// Walk the board in storage order, including marks obscured by another card.
+priv fn cycle_card(mut it: CanvasInteraction, board: model.Board, viewport: (f64, f64), reverse: bool) {
+    let count = board.cards.len()
+    if count == 0 { return }
+    let next = if reverse { count - 1 } else { 0 }
+    if !it.selected_cards.is_empty() && board.card_index(it.selected_cards[it.selected_cards.len() - 1]) is .Some(i) {
+        next = if reverse { (i + count - 1) % count } else { (i + 1) % count }
+    }
+    it.selected_cards = [board.cards[next].id.clone()]
+    it.tool = .Select
+    it.hovered_handle = .None
+    it.last_nudge = .None
+    it.last_click = .None
+    it.velocity = model.Point.default()
+    let rect = fit_rect(board.cards[next])
+    if rect.w * it.camera.z + 56.0 > viewport.0 || rect.h * it.camera.z + 180.0 > viewport.1 {
+        it.camera = model.fit(rect, viewport.0, viewport.1, FIT_PADDING, it.camera.z)
+    } else {
+        it.camera = model.nudged(it.camera, viewport.0, viewport.1, rect, 70.0, 110.0, 28.0)
+    }
+}
+
 priv fn enter_key(mut it: CanvasInteraction, board: model.Board, mut cmds: Vec<AppCommand>) {
     if it.active_artboard_id is .Some(card_id) {
         if it.selected_element is .Some(el) && el.editable_text {
@@ -1252,7 +1287,11 @@ priv fn enter_key(mut it: CanvasInteraction, board: model.Board, mut cmds: Vec<A
         }
     } else if it.selected_cards.len() == 1 {
         let id = it.selected_cards[0].clone()
-        enter_artboard(mut it, board, id, mut cmds)
+        if board.card(id) is .Some(card) && card.kind is .Note | .Idea | .Text {
+            begin_card_text(mut it, id, mut cmds)
+        } else {
+            enter_artboard(mut it, board, id, mut cmds)
+        }
     }
 }
 

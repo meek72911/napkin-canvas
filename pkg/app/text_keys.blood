@@ -7,15 +7,18 @@ priv fn is_edit_key(key: mac.NamedKey) -> bool {
     key is .Backspace | .Delete | .ArrowLeft | .ArrowRight | .ArrowUp | .ArrowDown | .Home | .End
 }
 
-/// Applies `key` with the macOS modifiers: Cmd goes to the end of the line, Alt by words,
-/// Shift extends the selection. The left and right arrows go where they point, also in text that
-/// runs right to left.
+/// Ctrl on Windows and Option on macOS move by word. Command on macOS moves by line.
 priv fn edit_text(mut e: src.InlineTextEditor, key: mac.NamedKey, primary: bool, shift: bool, alt: bool) {
+    let windows = std.os.target() is .Windows
+    if windows && primary && key == .Home { return e.set_cursor(0, shift) }
+    if windows && primary && key == .End { return e.set_cursor(e.buffer.len(), shift) }
+    let by_line = primary && !windows
+    let by_word = alt || (primary && windows)
     let back = if e.is_rtl() { key is .ArrowRight } else { key is .ArrowLeft }
     match key {
         .Backspace => {
             if e.selected_range().is_none() {
-                if primary { e.move_home(true) } else if alt { e.move_word_left(true) }
+                if by_line { e.move_home(true) } else if by_word { e.move_word_left(true) }
             }
             if e.selected_range().is_some() {
                 let _ = e.delete_selection()
@@ -25,7 +28,7 @@ priv fn edit_text(mut e: src.InlineTextEditor, key: mac.NamedKey, primary: bool,
         }
         .Delete => {
             if e.selected_range().is_none() {
-                if primary { e.move_end(true) } else if alt { e.move_word_right(true) }
+                if by_line { e.move_end(true) } else if by_word { e.move_word_right(true) }
             }
             if e.selected_range().is_some() {
                 let _ = e.delete_selection()
@@ -34,9 +37,9 @@ priv fn edit_text(mut e: src.InlineTextEditor, key: mac.NamedKey, primary: bool,
             }
         }
         .ArrowLeft | .ArrowRight => if back {
-            if primary { e.move_home(shift) } else if alt { e.move_word_left(shift) } else { e.move_left(shift) }
+            if by_line { e.move_home(shift) } else if by_word { e.move_word_left(shift) } else { e.move_left(shift) }
         } else {
-            if primary { e.move_end(shift) } else if alt { e.move_word_right(shift) } else { e.move_right(shift) }
+            if by_line { e.move_end(shift) } else if by_word { e.move_word_right(shift) } else { e.move_right(shift) }
         },
         .ArrowUp | .Home => e.move_home(shift),
         .ArrowDown | .End => e.move_end(shift),

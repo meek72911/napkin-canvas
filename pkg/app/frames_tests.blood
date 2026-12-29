@@ -23,6 +23,9 @@ test "when the graphics card fails three times the CPU draws the window" {
         let image = sk.Image.from_rgba(8, 8, true, blue)
         let images = sk.Handles.new()
         let p = test_frame(images.image(image))
+        let words = shot.window_words(p, images, 32, 16)
+        assert words.len() == 512 && words[0] == 0xff0000ff && words[200] == 0xff00ff00 && words[148] == 0xffff0000
+        assert !mac.present_words(words, 32, 17) && !mac.present_words([], 0, 0)
         assert looks_right(shot.window_pixels(p, images, 32, 16))
         assert shot.window_pixels(p, images, 0, 16).is_empty() && shot.window_pixels(p, images, 60000, 60000).is_empty()
 

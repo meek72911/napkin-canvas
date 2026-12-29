@@ -20,9 +20,12 @@
 #include <commdlg.h>
 #include <shellapi.h>
 #include <shobjidl.h>
+#include <shlobj.h>
 #include <stdint.h>
+#include "win_damage.h"
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -64,6 +67,7 @@ enum NkWinEventKind {
     NK_EV_IME_COMMIT = 16,
     NK_EV_DIALOG_CLOSED = 17,
     NK_EV_OPEN_FILE = 18,
+    NK_EV_POINTER_CANCELLED = 19,
 };
 
 typedef struct NkWinEvent {
@@ -85,6 +89,7 @@ static volatile LONG g_woken = 0;
 static volatile LONG g_redraw_pending = 0;
 static volatile LONG g_close_pending = 0;
 static int g_tracking_mouse = 0;
+static int g_drag_button = -1;
 static int g_is_fullscreen = 0;
 static DWORD g_saved_style = 0;
 static RECT g_saved_rect = {0, 0, 0, 0};
@@ -103,6 +108,7 @@ static HBITMAP g_old_bmp = NULL;
 static void *g_dib_bits = NULL;
 static int g_dib_w = 0;
 static int g_dib_h = 0;
+static int g_dib_valid = 0;
 
 static NkWinEvent g_queue[NK_QUEUE_CAP];
 static uint32_t g_q_head = 0;
@@ -180,6 +186,7 @@ static void free_backbuffer(void) {
     g_dib_bits = NULL;
     g_dib_w = 0;
     g_dib_h = 0;
+    g_dib_valid = 0;
 }
 
 static int ensure_backbuffer(HWND hwnd, int w, int h) {
@@ -254,6 +261,28 @@ static void push_button(HWND hwnd, uint32_t button, uint32_t pressed, uint32_t c
     q_push(&ev);
 }
 
+static void push_composition(HIMC himc, DWORD part) {
+    NkWinEvent ev = {0};
+    ev.kind = part == GCS_RESULTSTR ? NK_EV_IME_COMMIT : NK_EV_IME_PREEDIT;
+    LONG bytes = ImmGetCompositionStringW(himc, part, NULL, 0);
+    wchar_t buf[512];
+    // The event holds 511 bytes of UTF-8. Never consume a partial read.
+    if (bytes > 0 && bytes <= (LONG)sizeof buf && bytes % sizeof(wchar_t) == 0 &&
+        ImmGetCompositionStringW(himc, part, buf, (DWORD)bytes) == bytes) {
+        int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, buf,
+            (int)(bytes / sizeof(wchar_t)), (char *)ev.text, (int)sizeof ev.text - 1, NULL, NULL);
+        if (n > 0) {
+            ev.text[n] = 0;
+            q_push(&ev);
+            return;
+        }
+    }
+    if (part == GCS_COMPSTR) {
+        ev.text[0] = 0;
+        q_push(&ev);
+    }
+}
+
 extern int nk_d3d_win_has_swapchain(void);
 
 static LRESULT CALLBACK nk_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -272,7 +301,10 @@ static LRESULT CALLBACK nk_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // background over a presented GPU frame on expose.
             InterlockedExchange(&g_redraw_pending, 1);
         } else if (g_memdc && g_dib && g_dib_w > 0 && g_dib_h > 0) {
-            BitBlt(hdc, 0, 0, g_dib_w, g_dib_h, g_memdc, 0, 0, SRCCOPY);
+            if (!BitBlt(hdc, 0, 0, g_dib_w, g_dib_h, g_memdc, 0, 0, SRCCOPY)) {
+                g_dib_valid = 0;
+                InterlockedExchange(&g_redraw_pending, 1);
+            }
         } else {
             RECT rc;
             GetClientRect(hwnd, &rc);
@@ -335,6 +367,13 @@ static LRESULT CALLBACK nk_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_SETFOCUS:
     case WM_KILLFOCUS: {
+        if (msg == WM_KILLFOCUS) {
+            if (GetCapture() == hwnd) ReleaseCapture();
+            g_drag_button = -1;
+            g_last_mods = 0;
+        } else {
+            maybe_push_mods();
+        }
         NkWinEvent ev;
         memset(&ev, 0, sizeof ev);
         ev.kind = NK_EV_FOCUSED;
@@ -377,13 +416,37 @@ static LRESULT CALLBACK nk_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         q_push(&ev);
         return 0;
     }
-    case WM_LBUTTONDOWN: SetCapture(hwnd); push_button(hwnd, 0, 1, 1, lp); return 0;
-    case WM_LBUTTONDBLCLK: SetCapture(hwnd); push_button(hwnd, 0, 1, 2, lp); return 0;
-    case WM_LBUTTONUP: ReleaseCapture(); push_button(hwnd, 0, 0, 1, lp); return 0;
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONDBLCLK:
+        if (g_drag_button < 0) {
+            g_drag_button = (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) ? 0 : 2;
+            SetCapture(hwnd);
+            push_button(hwnd, (uint32_t)g_drag_button, 1, msg == WM_LBUTTONDBLCLK ? 2 : 1, lp);
+        }
+        return 0;
+    case WM_LBUTTONUP:
+    case WM_MBUTTONUP: {
+        int button = msg == WM_LBUTTONUP ? 0 : 2;
+        if (g_drag_button == button) {
+            // ReleaseCapture synchronously sends WM_CAPTURECHANGED even on normal release.
+            g_drag_button = -1;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            push_button(hwnd, (uint32_t)button, 0, 1, lp);
+        }
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        if (g_drag_button >= 0) {
+            g_drag_button = -1;
+            NkWinEvent ev = {0};
+            ev.kind = NK_EV_POINTER_CANCELLED;
+            q_push(&ev);
+        }
+        return 0;
     case WM_RBUTTONDOWN: push_button(hwnd, 1, 1, 1, lp); return 0;
     case WM_RBUTTONUP: push_button(hwnd, 1, 0, 1, lp); return 0;
-    case WM_MBUTTONDOWN: push_button(hwnd, 2, 1, 1, lp); return 0;
-    case WM_MBUTTONUP: push_button(hwnd, 2, 0, 1, lp); return 0;
     case WM_XBUTTONDOWN: {
         uint32_t btn = (GET_XBUTTON_WPARAM(wp) == XBUTTON1) ? 3 : 4;
         push_button(hwnd, btn, 1, 1, lp);
@@ -398,42 +461,8 @@ static LRESULT CALLBACK nk_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (!g_ime_allowed) return DefWindowProcW(hwnd, msg, wp, lp);
         HIMC himc = ImmGetContext(hwnd);
         if (himc) {
-            if (lp & GCS_COMPSTR) {
-                LONG bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, NULL, 0);
-                NkWinEvent ev;
-                memset(&ev, 0, sizeof ev);
-                ev.kind = NK_EV_IME_PREEDIT;
-                if (bytes > 0) {
-                    wchar_t *wbuf = (wchar_t *)malloc((size_t)bytes + 2);
-                    if (wbuf) {
-                        ImmGetCompositionStringW(himc, GCS_COMPSTR, wbuf, (DWORD)bytes);
-                        int wchars = (int)(bytes / sizeof(wchar_t));
-                        int u8 = WideCharToMultiByte(CP_UTF8, 0, wbuf, wchars, (char *)ev.text, (int)sizeof(ev.text) - 1, NULL, NULL);
-                        if (u8 > 0) ev.text[u8] = 0;
-                        free(wbuf);
-                    }
-                }
-                q_push(&ev);
-            }
-            if (lp & GCS_RESULTSTR) {
-                LONG bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, NULL, 0);
-                if (bytes > 0) {
-                    wchar_t *wbuf = (wchar_t *)malloc((size_t)bytes + 2);
-                    if (wbuf) {
-                        ImmGetCompositionStringW(himc, GCS_RESULTSTR, wbuf, (DWORD)bytes);
-                        int wchars = (int)(bytes / sizeof(wchar_t));
-                        NkWinEvent ev;
-                        memset(&ev, 0, sizeof ev);
-                        ev.kind = NK_EV_IME_COMMIT;
-                        int u8 = WideCharToMultiByte(CP_UTF8, 0, wbuf, wchars, (char *)ev.text, (int)sizeof(ev.text) - 1, NULL, NULL);
-                        if (u8 > 0) {
-                            ev.text[u8] = 0;
-                            q_push(&ev);
-                        }
-                        free(wbuf);
-                    }
-                }
-            }
+            if (lp & GCS_RESULTSTR) push_composition(himc, GCS_RESULTSTR);
+            if (lp & GCS_COMPSTR) push_composition(himc, GCS_COMPSTR);
             ImmReleaseContext(hwnd, himc);
         }
         return 0;
@@ -501,10 +530,10 @@ static LRESULT CALLBACK nk_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (pressed) {
             BYTE kb[256];
             if (GetKeyboardState(kb)) {
-                // Clear Ctrl/Alt when translating printable char for shortcuts only if not AltGr
+                // Leave dead-key state to TranslateMessage (Windows 10 1607 and newer).
                 wchar_t wbuf[8];
                 UINT sc = (UINT)((lp >> 16) & 0xFF);
-                int n = ToUnicode((UINT)wp, sc, kb, wbuf, 8, 0);
+                int n = ToUnicode((UINT)wp, sc, kb, wbuf, 8, 4);
                 if (n > 0 && wbuf[0] >= 32 && wbuf[0] != 127) {
                     int u8 = WideCharToMultiByte(CP_UTF8, 0, wbuf, n, (char *)ev.text, 31, NULL, NULL);
                     if (u8 > 0 && u8 < 32) ev.text[u8] = 0;
@@ -605,6 +634,7 @@ int nk_win_open(const char *title_utf8, int width_pt, int height_pt, int resizab
     g_redraw_pending = 1;
     g_close_pending = 0;
     g_tracking_mouse = 0;
+    g_drag_button = -1;
     g_is_fullscreen = 0;
     g_last_mods = 0;
 
@@ -747,15 +777,20 @@ void nk_win_set_cursor(int icon) {
     if (g_hwnd && g_cursor) SetCursor(g_cursor);
 }
 
-int nk_win_present_bgra(const uint8_t *pixels, int width, int height) {
-    if (!g_hwnd || !pixels || width <= 0 || height <= 0) return 0;
-    if (!ensure_backbuffer(g_hwnd, width, height)) return 0;
-    memcpy(g_dib_bits, pixels, (size_t)width * (size_t)height * 4);
+int nk_win_present_words(const uint32_t *pixels, int width, int height) {
+    if (!g_hwnd || !pixels || !ensure_backbuffer(g_hwnd, width, height)) return 0;
+    // GDI may still have a queued BitBlt reading this DIB.
+    if (!GdiFlush()) g_dib_valid = 0;
+    NkDamage d = nk_update_dib((uint32_t *)g_dib_bits, pixels, width, height, !g_dib_valid);
+    if (d.bottom == 0) return 1;
+    g_dib_valid = 0;
     HDC hdc = GetDC(g_hwnd);
     if (!hdc) return 0;
-    BOOL ok = BitBlt(hdc, 0, 0, width, height, g_memdc, 0, 0, SRCCOPY);
+    BOOL ok = BitBlt(hdc, d.left, d.top, d.right - d.left, d.bottom - d.top,
+                     g_memdc, d.left, d.top, SRCCOPY);
     ReleaseDC(g_hwnd, hdc);
-    return ok ? 1 : 0;
+    g_dib_valid = ok != 0;
+    return g_dib_valid;
 }
 
 static void pump_messages(void) {
@@ -819,8 +854,9 @@ int nk_win_next_event(uint64_t timeout_ns, NkWinEvent *out) {
 }
 
 int nk_win_clipboard_set(const char *utf8) {
-    if (!utf8) return 0;
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
+    // Do not cut a string that win_clipboard_text cannot read back.
+    if (!g_hwnd || !utf8 || strlen(utf8) >= 65536) return 0;
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, NULL, 0);
     if (wlen <= 0) return 0;
     HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (size_t)wlen * sizeof(wchar_t));
     if (!mem) return 0;
@@ -829,14 +865,13 @@ int nk_win_clipboard_set(const char *utf8) {
         GlobalFree(mem);
         return 0;
     }
-    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, dst, wlen);
+    int written = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, dst, wlen);
     GlobalUnlock(mem);
-    if (!OpenClipboard(g_hwnd)) {
+    if (written != wlen || !OpenClipboard(g_hwnd)) {
         GlobalFree(mem);
         return 0;
     }
-    EmptyClipboard();
-    if (!SetClipboardData(CF_UNICODETEXT, mem)) {
+    if (!EmptyClipboard() || !SetClipboardData(CF_UNICODETEXT, mem)) {
         CloseClipboard();
         GlobalFree(mem);
         return 0;
@@ -858,7 +893,13 @@ int nk_win_clipboard_get(char *out_buf, int cap) {
         CloseClipboard();
         return -1;
     }
-    int n = WideCharToMultiByte(CP_UTF8, 0, src, -1, out_buf, cap, NULL, NULL);
+    // Clipboard handles are supplied by other applications. Bound the NUL search
+    // by both the backing allocation and the largest string the caller can use.
+    SIZE_T units = GlobalSize(h) / sizeof(wchar_t);
+    if (units > (SIZE_T)cap) units = (SIZE_T)cap;
+    const wchar_t *end = wmemchr(src, 0, units);
+    int n = end ? WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, src,
+        (int)(end - src + 1), out_buf, cap, NULL, NULL) : 0;
     GlobalUnlock(h);
     CloseClipboard();
     if (n <= 0) return -1;
@@ -883,6 +924,7 @@ void nk_win_set_ime_allowed(int allowed) {
 }
 
 void nk_win_set_ime_cursor_area(double x, double y, double w, double h) {
+    (void)w;
     if (!g_hwnd || !g_ime_allowed) return;
     HIMC himc = ImmGetContext(g_hwnd);
     if (!himc) return;
@@ -896,6 +938,33 @@ void nk_win_set_ime_cursor_area(double x, double y, double w, double h) {
     ImmReleaseContext(g_hwnd, himc);
 }
 
+// Select the directory itself. Never interpret a path as Explorer switches.
+int nk_win_reveal_folder(const char *folder) {
+    if (!folder || !*folder) return 0;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, folder, -1, NULL, 0);
+    if (n < 2 || n > 32768) return 0;
+    wchar_t *path = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
+    if (!path) return 0;
+    int ok = 0;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, folder, -1, path, n) == n) {
+        for (int i = 0; i < n; i++) if (path[i] == L'/') path[i] = L'\\';
+        DWORD attrs = GetFileAttributesW(path);
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+            HRESULT init = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            if (SUCCEEDED(init) || init == RPC_E_CHANGED_MODE) {
+                PIDLIST_ABSOLUTE item = NULL;
+                if (SUCCEEDED(SHParseDisplayName(path, NULL, &item, 0, NULL)) && item) {
+                    ok = SUCCEEDED(SHOpenFolderAndSelectItems(item, 0, NULL, 0));
+                    CoTaskMemFree(item);
+                }
+                if (SUCCEEDED(init)) CoUninitialize();
+            }
+        }
+    }
+    free(path);
+    return ok;
+}
+
 uint64_t nk_win_pick_folder(const char *title_utf8, const char *start_dir_utf8) {
     if (!g_hwnd) return 0;
     uint64_t token = ++g_dialog_token;
@@ -907,11 +976,10 @@ uint64_t nk_win_pick_folder(const char *title_utf8, const char *start_dir_utf8) 
 
     HRESULT hr_init = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     IFileOpenDialog *dlg = NULL;
-    if (SUCCEEDED(CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_ALL, &IID_IFileOpenDialog, (void **)&dlg)) && dlg) {
+    if ((SUCCEEDED(hr_init) || hr_init == RPC_E_CHANGED_MODE) && SUCCEEDED(CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_ALL, &IID_IFileOpenDialog, (void **)&dlg)) && dlg) {
         DWORD opts = 0;
-        if (SUCCEEDED(dlg->lpVtbl->GetOptions(dlg, &opts))) {
-            dlg->lpVtbl->SetOptions(dlg, opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR);
-        }
+        int ready = SUCCEEDED(dlg->lpVtbl->GetOptions(dlg, &opts)) &&
+            SUCCEEDED(dlg->lpVtbl->SetOptions(dlg, opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST));
         if (title_utf8 && *title_utf8) {
             wchar_t wt[256];
             if (MultiByteToWideChar(CP_UTF8, 0, title_utf8, -1, wt, 256) > 0) {
@@ -928,12 +996,12 @@ uint64_t nk_win_pick_folder(const char *title_utf8, const char *start_dir_utf8) 
                 }
             }
         }
-        if (SUCCEEDED(dlg->lpVtbl->Show(dlg, g_hwnd))) {
+        if (ready && SUCCEEDED(dlg->lpVtbl->Show(dlg, g_hwnd))) {
             IShellItem *item = NULL;
             if (SUCCEEDED(dlg->lpVtbl->GetResult(dlg, &item)) && item) {
                 PWSTR wpath = NULL;
                 if (SUCCEEDED(item->lpVtbl->GetDisplayName(item, SIGDN_FILESYSPATH, &wpath)) && wpath) {
-                    int u8 = WideCharToMultiByte(CP_UTF8, 0, wpath, -1, (char *)ev.text, (int)sizeof(ev.text), NULL, NULL);
+                    int u8 = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wpath, -1, (char *)ev.text, (int)sizeof(ev.text), NULL, NULL);
                     if (u8 > 1) ev.u3 = 1;
                     CoTaskMemFree(wpath);
                 }
@@ -959,17 +1027,17 @@ uint64_t nk_win_save_file(const char *title_utf8, const char *start_dir_utf8, co
     wchar_t file_buf[MAX_PATH];
     memset(file_buf, 0, sizeof file_buf);
     if (name_utf8 && *name_utf8) {
-        MultiByteToWideChar(CP_UTF8, 0, name_utf8, -1, file_buf, MAX_PATH);
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name_utf8, -1, file_buf, MAX_PATH)) return 0;
     }
     wchar_t title_buf[256];
     title_buf[0] = 0;
     if (title_utf8 && *title_utf8) {
-        MultiByteToWideChar(CP_UTF8, 0, title_utf8, -1, title_buf, 256);
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, title_utf8, -1, title_buf, 256)) title_buf[0] = 0;
     }
     wchar_t dir_buf[MAX_PATH];
     dir_buf[0] = 0;
     if (start_dir_utf8 && *start_dir_utf8) {
-        MultiByteToWideChar(CP_UTF8, 0, start_dir_utf8, -1, dir_buf, MAX_PATH);
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, start_dir_utf8, -1, dir_buf, MAX_PATH)) dir_buf[0] = 0;
     }
 
     OPENFILENAMEW ofn;
@@ -982,7 +1050,7 @@ uint64_t nk_win_save_file(const char *title_utf8, const char *start_dir_utf8, co
     ofn.lpstrInitialDir = dir_buf[0] ? dir_buf : NULL;
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (GetSaveFileNameW(&ofn)) {
-        int u8 = WideCharToMultiByte(CP_UTF8, 0, file_buf, -1, (char *)ev.text, (int)sizeof(ev.text), NULL, NULL);
+        int u8 = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, file_buf, -1, (char *)ev.text, (int)sizeof(ev.text), NULL, NULL);
         if (u8 > 1) ev.u3 = 1;
     }
     q_push(&ev);

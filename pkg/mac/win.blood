@@ -24,14 +24,16 @@ pub extern service WinHost {
     @target(os: "windows") fn metrics(mut w: u32, mut h: u32, mut scale: f64) = "nk_win_metrics"
     @target(os: "windows") fn request_redraw() = "nk_win_request_redraw"
     @target(os: "windows") fn set_cursor(icon: i32) = "nk_win_set_cursor"
-    @target(os: "windows") fn present_bgra(@ptr pixels: [u8], width: i32, height: i32) -> i32 = "nk_win_present_bgra"
+    @target(os: "windows") fn present_words(@ptr pixels: [u32], width: i32, height: i32) -> i32 = "nk_win_present_words"
     @target(os: "windows") fn next_event(timeout_ns: u64, mut out: WinEvent) -> i32 = "nk_win_next_event"
     @target(os: "windows") fn clipboard_set(text: std.ffi.CStr) -> i32 = "nk_win_clipboard_set"
     @target(os: "windows") fn clipboard_get(@ptr mut out: [u8], cap: i32) -> i32 = "nk_win_clipboard_get"
     @target(os: "windows") fn set_ime_allowed(allowed: i32) = "nk_win_set_ime_allowed"
     @target(os: "windows") fn set_ime_cursor_area(x: f64, y: f64, w: f64, h: f64) = "nk_win_set_ime_cursor_area"
+    @target(os: "windows") fn reveal_folder(path: std.ffi.CStr) -> i32 = "nk_win_reveal_folder"
     @target(os: "windows") fn pick_folder(title: std.ffi.CStr, start_dir: std.ffi.CStr) -> u64 = "nk_win_pick_folder"
     @target(os: "windows") fn save_file(title: std.ffi.CStr, start_dir: std.ffi.CStr, name: std.ffi.CStr) -> u64 = "nk_win_save_file"
+    @target(os: "windows") fn d3d_win_software_cpu() -> i32 = "nk_d3d_win_software_cpu"
     @target(os: "windows") fn d3d_win_device() -> u64 = "nk_d3d_win_device"
     @target(os: "windows") fn d3d_win_queue() -> u64 = "nk_d3d_win_queue"
     @target(os: "windows") fn d3d_win_next_drawable(mut w: u32, mut h: u32) -> u64 = "nk_d3d_win_next_drawable"
@@ -86,10 +88,15 @@ fn win_set_cursor(icon: CursorIcon) needs { WinHost } {
     WinHost.set_cursor(id)
 }
 
-/// Presents top-down BGRA8888 pixels to the native Windows window.
-pub fn present_bgra(pixels: [u8], width: i32, height: i32) -> bool needs { Sys } {
+pub fn software_cpu() -> bool needs { Sys } {
+    if std.os.target() is .Windows { WinHost.d3d_win_software_cpu() != 0 } else { false }
+}
+
+/// Borrows tightly packed raster words, red in the low byte, for one synchronous presentation.
+pub fn present_words(pixels: [u32], width: i32, height: i32) -> bool needs { Sys } {
+    if width <= 0 || height <= 0 || pixels.len() != width.to_u64() * height.to_u64() { return false }
     if std.os.target() is .Windows {
-        WinHost.present_bgra(pixels, width, height) != 0
+        WinHost.present_words(pixels, width, height) != 0
     } else {
         false
     }
@@ -119,6 +126,16 @@ priv fn ctext_of(bytes: [u8; 512]) -> Option<str> {
     let out = std.bytes.Bytes.with_capacity(end)
     for i in 0..end { out.push_byte(bytes[i]) }
     .Some(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+pub fn win_reveal_folder(path: str) -> bool needs { Sys } {
+    if !(std.os.target() is .Windows) { return false }
+    provide { std.mem.Arena } {
+        match (try std.ffi.CStr.from_str(path)) {
+            .Ok(c) => WinHost.reveal_folder(c) != 0
+            .Err(_) => false
+        }
+    }
 }
 
 fn win_pick_folder(title: str, start_dir: str) -> Option<u64> needs { WinHost } {
@@ -329,6 +346,7 @@ fn win_poll(timeout_ns: u64) -> Option<Event> needs { WinHost } {
             .Some(p) => .Some(.OpenFiles([p]))
             .None => .None
         }
+        19 => .Some(.PointerCancelled)
         _ => .None
     }
 }

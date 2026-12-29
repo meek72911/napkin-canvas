@@ -74,12 +74,15 @@ priv fn open_command(exe: str, board: model.BoardRecord, theme: render.ThemeMode
     cmd
 }
 
-/// The command that shows `folder` in the Finder.
-priv fn reveal_command(folder: str) -> std.sys.Command {
+priv fn show_folder(folder: str) needs { std.sys.Fs, std.sys.Process, mac.Sys } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        if !mac.win_reveal_folder(folder) { fail std.sys.IoError { kind: .Invalid, path: folder.clone() } }
+        return
+    }
     let cmd = std.sys.command("open")
     std.sys.arg(mut cmd, "-R")
     std.sys.arg(mut cmd, folder)
-    cmd
+    launch(cmd)?
 }
 
 /// Starts `cmd` on its own: it outlives this process and shares no stream with it.
@@ -87,6 +90,17 @@ priv fn reveal_command(folder: str) -> std.sys.Command {
 /// A shell starts it and ends at once. The program then belongs to the system, which clears it away
 /// when it ends; a child of this process would stay behind as a zombie until this one ended too.
 priv fn launch(cmd: std.sys.Command) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, detached: true })?
+        match child.detach() {
+            .Ok(_) => return
+            .Err(problem) => {
+                let std.sys.IoDetachError { child: handle, error } = move problem
+                handle.abort()
+                fail move error
+            }
+        }
+    }
     // The shell would not say so.
     if cmd.program.contains("/") { let _ = std.sys.Fs.stat(cmd.program)? }
     let shell = std.sys.command("/bin/sh")

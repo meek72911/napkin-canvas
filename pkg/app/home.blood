@@ -203,6 +203,7 @@ pub fn Home.on_event(mut h: Home, mut ui: render.Ui, event: mac.Event) needs { A
         .Ime(.Commit(text)) => h.edit(mut ui, { mut e => e.insert_text(text) })
         // Boards may have been opened, changed or deleted while the window was away.
         .Focused(true) => h.refresh()
+        .PointerCancelled => h.pressed = .None
         .Focused(false) => {
             h.modifiers = mac.ModifiersState.from_bits(0)
             h.pressed = .None
@@ -310,7 +311,7 @@ fn Home.on_menu(mut h: Home, id: str, index: u64) needs { AppServices } {
     let record = h.shelf.entries[at].record.clone()
     if id == render.HOME_MENU_WINDOW { h.open_card(index, true) }
     if id == render.HOME_MENU_REVEAL {
-        try { launch(reveal_command(record.folder))? } catch { why => h.show_toast("Could not show the folder: ${io_text(why)}") }
+        try { show_folder(record.folder)? } catch { why => h.show_toast("Could not show the folder: ${io_text(why)}") }
     }
     if id == render.HOME_MENU_COPY { h.put_on_clipboard(record.folder, "Copied ${record.folder}") }
     if id == render.HOME_MENU_REMOVE {
@@ -462,16 +463,14 @@ fn Home.on_shortcut(mut h: Home, mut ui: render.Ui, letter: str, shift: bool) ne
         "n" => if h.dialog.is_none() { h.start_new_board(mut ui) }
         "o" => if h.dialog.is_none() { h.pick_folder(.BoardToOpen) }
         "a" => h.edit(mut ui, { mut e => e.select_all() })
-        "c" => {
+        "c" | "x" => {
             let chosen = if h.dialog is .Some(d) { d.name.selected_text() } else { h.filter.selected_text() }
-            if chosen is .Some(text) { h.put_on_clipboard(text, "Copied") }
+            let .Some(text) = chosen else { return }
+            if !mac.set_clipboard(text) { return h.show_toast("Copy failed: the clipboard is unavailable") }
+            if letter == "x" { h.edit(mut ui, { mut e => { let _ = e.delete_selection() } }) }
+            h.show_toast(if letter == "x" { "Cut" } else { "Copied" })
         }
-        "x" => {
-            let cut: Option<str> = .None
-            h.edit(mut ui, { mut e => cut = e.cut() })
-            if cut is .Some(text) { h.put_on_clipboard(text, "Cut") }
-        }
-        "v" => if mac.clipboard_text() is .Some(text) {
+        "v" => if mac.clipboard_text() is .Some(text) && !text.is_empty() {
             let line = std.text.replace(std.text.replace(text, "\n", " "), "\r", " ")
             h.edit(mut ui, { mut e => e.insert_text(line) })
         }

@@ -151,6 +151,12 @@ test "D3D11 allocates raw views, waits for completion, and validates bounds" {
         free(raw)
         assert memory(device) == before
 
+        // 7x3, 3x1 and 1x1. The unrounded 4/3 estimate is wrong for this chain.
+        let mip = new_texture(device, mac.PX_COLOR, 7, 3, 1, 0)
+        assert mip != 0 && memory(device) == before + 100
+        free(mip)
+        assert memory(device) == before
+
         let tex = new_texture(device, mac.PX_COLOR, 2, 2, 0, 0)
         assert tex != 0
         let square: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]

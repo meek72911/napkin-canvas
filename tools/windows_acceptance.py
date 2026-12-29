@@ -2,6 +2,7 @@
 """Independent acceptance runner. No network except the fixture's loopback server.
 Run on Linux or Windows: python tools/windows_acceptance.py --binary PATH --out NEW_DIR
 Windows-only native test: add --gui. Use --require-d3d to require D3D (may use software WARP).
+Add --baseline PATH to compare two executables in the same Windows session.
 Fresh-process latency (not OS-cold) and warm server latency are measured separately.
 Never run GUI capture on a personal desktop; only an isolated, disposable QA session.
 """
@@ -39,7 +40,7 @@ def sha(data): return hashlib.sha256(data).hexdigest()
 def summary(xs):
     if not xs: return None
     vals=sorted(xs)
-    return dict(n=len(vals),p50_ms=round(statistics.median(vals),3),p95_ms=round(vals[math.ceil(.95*len(vals))-1],3),min_ms=round(vals[0],3),max_ms=round(vals[-1],3),samples_ms=[round(x,3) for x in xs])
+    return dict(n=len(vals),p50_ms=round(statistics.median(vals),3),p95_ms=round(vals[math.ceil(.95*len(vals))-1],3),p99_ms=round(vals[math.ceil(.99*len(vals))-1],3),min_ms=round(vals[0],3),max_ms=round(vals[-1],3),samples_ms=[round(x,3) for x in xs])
 
 def mem_sample(pid):
     if sys.platform.startswith("linux"):
@@ -92,6 +93,139 @@ def fixture(board,count=3):
         (board/f"{i+1:02d}-card.html").write_text('<!doctype html><html><head><meta charset="utf-8"><meta name="canvas-viewport" content="640x360"><title>QA '+str(i+1)+'</title><link rel="stylesheet" href="assets/style.css"></head><body><main><h1 id="title">'+title+'</h1><p>QA fixture: no remote assets.</p><div class="mark"></div><img src="'+uri+'" alt="QA mark"></main></body></html>\n',encoding="utf8",newline="\n")
     return board/"01-card.html"
 
+
+def wheel_trace():
+    return [dict(op="wheel", x=450, y=320, dx=16 if i%3==0 else 0,
+                 dy=40 if i//10%2 else -40, zoom=(i%3!=0)) for i in range(120)]
+
+def digest(obj):
+    return sha(json.dumps(obj,sort_keys=True,separators=(",",":")).encode())
+
+def settle(ask):
+    deadline=time.monotonic()+30
+    while time.monotonic()<deadline:
+        state=ask(op="state")
+        if not state["frame"]["pending"] and not state["frame"]["fastCamera"]:
+            return state
+        time.sleep(.1)
+    raise TimeoutError("camera or texture queue never settled")
+
+def renderer(mode,frames,log,require_d3d,baseline):
+    paths={frame["byCpu"] for frame in frames}
+    assert len(paths)==1,"renderer changed during measurement"
+    cpu=paths.pop()
+    if mode in ("cpu","refuse"):
+        assert cpu,"forced/failure CPU path was not used"
+    if mode=="refuse":
+        assert "frames in a row: 3" in log,"no proof of the three injected render failures"
+    if require_d3d and (mode=="d3d" or (mode=="default" and baseline)):
+        assert not cpu,"D3D unavailable (CPU fallback)"
+    adapter=None
+    if mode!="cpu" and not baseline:
+        entries=[json.loads(line.removeprefix("NAPKIN_D3D ")) for line in log.splitlines() if line.startswith("NAPKIN_D3D ")]
+        if not entries and cpu and not require_d3d:
+            return cpu,None
+        assert entries,"missing adapter evidence"
+        adapter=entries[-1]
+        assert all(item==adapter for item in entries),"adapter changed"
+        assert adapter["kind"] in ("warp","software","non_software","unknown"),adapter
+        assert adapter["driver"] in ("hardware","warp"),adapter
+        assert {"description","vendor_id","device_id","flags","feature_level"}<=adapter.keys(),adapter
+        prefer_cpu=mode=="default" and adapter["kind"] in ("warp","software")
+        assert adapter["policy"]==("cpu" if prefer_cpu else "d3d"),adapter
+        if prefer_cpu or require_d3d:
+            assert cpu==(prefer_cpu or mode=="refuse"),"renderer inconsistent with policy"
+    return cpu,adapter
+
+def compare(before,after):
+    for field in ("fixture_sha256","trace_sha256","camera_sha256","viewport","dpi","board_cards","mode"):
+        assert before[field]==after[field],f"not comparable: {field}"
+    def delta(a,b):
+        return dict(baseline=a,candidate=b,change_percent=round(100*(b-a)/a,2) if a else None)
+    result={"baseline_cpu":before["by_cpu"],"candidate_cpu":after["by_cpu"],
+            "observed_os_peak_bytes":delta(before["observed_os_peak_bytes"],after["observed_os_peak_bytes"])}
+    for metric in ("qa_roundtrip","draw_instrumentation","acquire"):
+        a,b=before[metric],after[metric]
+        assert a["n"]==b["n"]
+        result[metric]={k:delta(a[k],b[k]) for k in ("p50_ms","p95_ms","p99_ms")}
+    return result
+
+def editor_workflow(ask,post_keys,board,out,capture):
+    def key(name,**mods):
+        return ask(op="shortcut",key=name,**mods)
+    def edit(name):
+        return ask(op="editor_key",key=name,primary=True)
+    def x_of(state,card):
+        return next(c["screen"]["x"] for c in state["cards"] if c["id"]==card)
+    state=key("Escape")
+    first,second=state["cards"][:2]
+    card=first["id"]
+    assert not state["selected_cards"]
+    post_keys()
+    deadline=time.monotonic()+5
+    while time.monotonic()<deadline:
+        state=ask(op="state")
+        if state["selected_cards"]:break
+        time.sleep(.05)
+    assert state["selected_cards"]==[card],"posted Win32 Tab did not select first artboard"
+    assert key("Tab")["selected_cards"]==[second["id"]],"forward selection"
+    state=key("Tab",shift=True)
+    assert state["selected_cards"]==[card],"backward selection"
+    x=x_of(state,card)
+    moved=x_of(key("ArrowRight",shift=True),card)
+    assert moved>x,"card nudge"
+    assert x_of(key("z",primary=True),card)==x,"board undo"
+    assert x_of(key("y",primary=True),card)==moved,"board redo"
+    assert x_of(key("z",primary=True),card)==x,"restore card"
+    assert key("Enter")["active_artboard_id"]==card,"enter artboard"
+    key("2",shift=True)
+    settle(ask)
+    box=ask(op="element_rect",card_id=card,selector="#title")["screen"]
+    state=ask(op="click",x=box["x"]+min(20,box["w"]/2),y=box["y"]+box["h"]/2)
+    assert state.get("selected_element"),"heading hit-test failed"
+    inline=key("Enter").get("inline_editor")
+    assert inline and inline["text"]=="Napkin native QA","start inline edit"
+    edit("KeyA")
+    ask(op="ime_commit",text="Native QA draft")
+    assert edit("ArrowLeft")["inline_editor"]["caret"]==10,"Ctrl+Left"
+    assert edit("ArrowRight")["inline_editor"]["caret"]==15,"Ctrl+Right"
+    assert edit("Backspace")["inline_editor"]["text"]=="Native QA ","Ctrl+Backspace"
+    new="Native QA Δ"
+    assert ask(op="ime_commit",text="Δ")["inline_editor"]["text"]==new
+    path=board/pathlib.Path(first["html_path"]).name
+    old=path.read_bytes()
+    expected=old.replace(b"Napkin native QA",new.encode(),1)
+    assert expected!=old
+    assert not edit("Enter").get("inline_editor")
+    assert path.read_bytes()==expected,"inline commit changed unrelated bytes or failed"
+    key("z",primary=True)
+    assert path.read_bytes()==old,"source undo"
+    key("y",primary=True)
+    assert path.read_bytes()==expected,"source redo"
+    settle(ask)
+    screenshot=capture(out/"gui-edited.png")
+    key("e",primary=True)
+    ask(op="click_hud",id="pdf-menu:scope-selected")
+    state=ask(op="click_hud",id="pdf-menu:original")
+    pdf=board/"slide-export.pdf"
+    assert pdf.exists(),state.get("toast")
+    data=pdf.read_bytes()
+    assert data.startswith(b"%PDF-") and len(re.findall(rb"/Type\s*/Page\b",data))==1,"selected PDF"
+    (out/"gui-selected.pdf").write_bytes(data)
+    for _ in range(3):key("Escape")
+    state=key("s")
+    x,y=(d/2 for d in state["viewport"])
+    shapes=lambda st:[c["id"] for c in st["cards"] if c["kind"]=="shape"]
+    drawn=ask(op="drag",x1=x-60,y1=y-40,x2=x+60,y2=y+40,steps=8)
+    assert len(shapes(drawn))==1,"shape drag"
+    assert not shapes(key("z",primary=True)),"shape undo"
+    assert shapes(key("y",primary=True))==shapes(drawn),"shape redo"
+    return dict(input="posted Win32 Space and Tab keydown/up, then QA socket commands",
+                selection_cycle=True,shape_create_undo_redo=True,
+                board_nudge_undo_redo=True,heading_hit=True,word_navigation_delete=True,
+                unicode_commit=True,source_undo_redo=True,original_sha256=sha(old),
+                edited_sha256=sha(expected),screenshot=screenshot,selected_pdf_pages=1,pdf_sha256=sha(data))
+
 class Runner:
     def __init__(self,args):
         self.binary=str(pathlib.Path(args.binary).resolve())
@@ -103,6 +237,8 @@ class Runner:
         for k in list(self.env):
             if k.startswith("NAPKIN_") and k not in ("NAPKIN_HOME","NAPKIN_DATA_DIR"):self.env.pop(k)
         self.report=dict(platform=platform.platform(),machine=platform.machine(),python=platform.python_version(),binary_sha256=sha(pathlib.Path(self.binary).read_bytes()),binary_bytes=pathlib.Path(self.binary).stat().st_size,tests={},measurements={},limitations=["Fresh process does not mean cold OS cache","RSS = Linux resident set / Windows working set; report metrics separately","PSS only available on Linux and not compared to Windows","GUI QA commands are synthetic input; not physical mouse or DPI hardware proof"])
+        self.report["method"]="Median p50 and nearest-rank p95/p99. Small samples have coarse tails. GUI starts fit after ten warm-up commands. One serial trace per process. Negative change means lower time or memory."
+        self.report["harness_sha256"]=sha(pathlib.Path(__file__).read_bytes())
         self.i=0
     def test(self,name,fn):
         try:
@@ -292,7 +428,18 @@ class Runner:
                 if p.poll() is None:p.terminate()
                 try:p.wait(10)
                 except subprocess.TimeoutExpired:p.kill();p.wait()
-    def gui(self,mode,count,require_d3d):
+    def gui(self,mode,count,require_d3d,baseline):
+        # The absolute file URI embedded in card 2 and the title must match across processes.
+        board=self.out/"GUI"
+        label=("baseline-" if baseline else "")+mode
+        fixture(board,count)
+        fixture_hash=digest({p.relative_to(board).as_posix():sha(p.read_bytes()) for p in board.rglob("*") if p.is_file()})
+        try:
+            return self.run_gui(mode,count,require_d3d,baseline,board,label,fixture_hash)
+        finally:
+            board.rename(self.out/f"GUI-{label}")
+
+    def run_gui(self,mode,count,require_d3d,baseline,board,label,fixture_hash):
         import ctypes as C
         from ctypes import wintypes as T
         assert sys.platform=="win32","GUI proof requires Windows"
@@ -303,11 +450,10 @@ class Runner:
         u.GetDpiForWindow.argtypes=[T.HWND];u.GetDpiForWindow.restype=T.UINT
         u.SetWindowPos.argtypes=[T.HWND,T.HWND,C.c_int,C.c_int,C.c_int,C.c_int,T.UINT]
         u.PostMessageW.argtypes=[T.HWND,T.UINT,T.WPARAM,T.LPARAM]
-        board=self.out/f"GUI-{mode}";fixture(board,count)
         port=freeport();qa=freeport()
-        env=dict(self.env,NAPKIN_QA_SOCK=f"127.0.0.1:{qa}",NAPKIN_HOME=str(self.out/f"gui-home-{mode}"),NAPKIN_DATA_DIR=str(self.out/f"gui-data-{mode}"))
-        if mode=="cpu":env["NAPKIN_GPU"]="cpu"
-        elif mode=="refuse":env["NAPKIN_GPU"]="refuse"
+        while port==qa:qa=freeport()
+        env=dict(self.env,NAPKIN_QA_SOCK=f"127.0.0.1:{qa}",NAPKIN_HOME=str(self.out/f"gui-home-{label}"),NAPKIN_DATA_DIR=str(self.out/f"gui-data-{label}"))
+        if mode!="default":env["NAPKIN_GPU"]=mode
         def ask(**cmd):
             with socket.create_connection(("127.0.0.1",qa),timeout=30) as s:
                 s.sendall(json.dumps(cmd).encode()+b"\n")
@@ -316,8 +462,9 @@ class Runner:
                 answer=json.loads(line)
                 assert answer.get("ok"),answer
                 return answer
-        with (self.out/f"gui-{mode}.log").open("wb") as log:
-            p=subprocess.Popen([self.binary,"open",str(board),"--port",str(port),"--dark"],env=env,stdout=log,stderr=log)
+        log_path=self.out/f"gui-{label}.log"
+        with log_path.open("wb") as log:
+            p=subprocess.Popen([baseline or self.binary,"open",str(board),"--port",str(port),"--dark"],env=env,stdout=log,stderr=log)
             hwnd=0
             try:
                 deadline=time.monotonic()+45
@@ -328,42 +475,67 @@ class Runner:
                     if state.get("screen")=="board" and len(state.get("cards",[]))>=count:break
                     time.sleep(.1)
                 else:raise TimeoutError("native board readiness")
-                hwnd=state["window_id"]; pid=T.DWORD()
-                u.GetWindowThreadProcessId(hwnd,C.byref(pid))
-                assert hwnd and pid.value==p.pid and u.IsWindowVisible(hwnd),"not owned visible native Win32 window"
+                owned=state["window_id"]; pid=T.DWORD()
+                u.GetWindowThreadProcessId(owned,C.byref(pid))
+                assert owned and pid.value==p.pid and u.IsWindowVisible(owned),"not owned visible native Win32 window"
+                hwnd=owned
                 dpi=u.GetDpiForWindow(hwnd);assert dpi>=96
-                initial=state["camera"]
                 sizes=[]
                 for width,height in ((1024,768),(900,620),(1150,800)):
                     assert u.SetWindowPos(hwnd,0,0,0,width,height,0x16)
                     time.sleep(.3);now=ask(op="state")
                     sizes.append(now["viewport"])
                 assert len({tuple(x) for x in sizes})>=2,"native resize didn't change viewport"
-                # Wait for textures before measuring steady transport wall times.
-                for _ in range(50):
-                    state=ask(op="state")
-                    if not state["frame"]["pending"]:break
-                    time.sleep(.1)
-                times=[];draw=[];frames=[];memory=[]
-                for i in range(120):
-                    t=time.perf_counter(); state=ask(op="wheel",x=450,y=320,dx=16 if i%3==0 else 0,dy=40 if i//10%2 else -40,zoom=(i%3!=0))
+                trace=wheel_trace()
+                ask(op="shortcut",key="1",shift=True)
+                settle(ask)
+                for cmd in trace[:10]:
+                    ask(**cmd)
+                ask(op="shortcut",key="1",shift=True)
+                state=settle(ask)
+                cameras=[state["camera"]]
+                times=[];frames=[];memory=[mem_sample(p.pid)]
+                for cmd in trace:
+                    t=time.perf_counter()
+                    state=ask(**cmd)
                     times.append((time.perf_counter()-t)*1000)
-                    frames.append(state["frame"]);draw.append(state["frame"]["drawMs"])
-                    m=mem_sample(p.pid)
-                    if m.get("os_peak_rss_bytes") is not None:memory.append(m["os_peak_rss_bytes"])
-                assert state["camera"]!=initial,"pan/zoom no state change"
+                    frames.append(state["frame"])
+                    cameras.append(state["camera"])
+                    memory.append(mem_sample(p.pid))
+                assert cameras[0]!=cameras[1] and cameras[1]["z"]!=cameras[2]["z"],"pan or zoom missing"
                 assert frames[-1]["shown"]>frames[0]["shown"],"frames stopped"
-                by_cpu=frames[-1]["byCpu"]
-                if mode!="default":assert by_cpu,"forced/failure CPU path was not used"
-                if require_d3d and mode=="default":assert not by_cpu,"D3D unavailable (CPU fallback)"
-                state=ask(op="shortcut",key="1",shift=True)
-                # Fit returns artboards to view; wait for settled textures before taking proof.
-                for _ in range(50):
-                    state=ask(op="state")
-                    if not state["frame"]["pending"]:break
-                    time.sleep(.1)
-                screenshot=capture_owned(hwnd,p.pid,self.out/f"gui-{mode}.png")
-                return dict(mode=mode,by_cpu=by_cpu,d3d_adapter="not identified" if not by_cpu else None,viewport=state["viewport"],dpi=dpi,resize_viewports=sizes,board_cards=count,qa_roundtrip=summary(times),draw_instrumentation=summary(draw),observed_os_peak_bytes=max(memory) if memory else None,window_screenshot=screenshot,limitations=["QA roundtrip is transport + render + schedule, not display FPS","drawMs is app instrumentation, not display present cadence or GPU timestamps","D3D non-CPU does not distinguish hardware from software WARP; no physical input, DPI-monitor move or hardware device-loss proof"])
+                assert all(m.get("rss_bytes") and m.get("os_peak_rss_bytes") for m in memory),"working set unavailable"
+                by_cpu,adapter=renderer(mode,frames,log_path.read_text(encoding="utf8",errors="replace"),require_d3d,baseline)
+                ask(op="shortcut",key="1",shift=True)
+                state=settle(ask)
+                assert state["theme"]=="dark" and len(state["cards"])==count
+                screenshot=capture_owned(hwnd,p.pid,self.out/f"gui-{label}.png")
+                result=dict(mode=mode,by_cpu=by_cpu,d3d_adapter=adapter,viewport=state["viewport"],
+                            dpi=dpi,resize_viewports=sizes,board_cards=count,fixture_sha256=fixture_hash,
+                            trace_sha256=digest(trace),camera_sha256=digest(cameras),warmup_commands=10,
+                            qa_roundtrip=summary(times),draw_instrumentation=summary([f["drawMs"] for f in frames]),
+                            acquire=summary([f["acquireMs"] for f in frames]),
+                            rss_bytes=[m["rss_bytes"] for m in memory],
+                            observed_os_peak_bytes=max(m["os_peak_rss_bytes"] for m in memory),
+                            max_texture_mb=max(f["textureMb"] for f in frames),window_screenshot=screenshot,
+                            limitations=["QA roundtrip includes transport, scheduling and rendering",
+                                         "drawMs excludes Present. Neither metric establishes display FPS or physical hardware performance",
+                                         "Adapter metadata describes this process only. No physical input, monitor move or device-loss proof"])
+                if not baseline and mode=="default":
+                    def light():
+                        assert ask(op="shortcut",key="l",primary=True,shift=True)["theme"]=="light"
+                        settle(ask)
+                        shot=capture_owned(hwnd,p.pid,self.out/"gui-light.png")
+                        assert shot["sha256"]!=screenshot["sha256"],"theme did not repaint"
+                        return shot
+                    def post_keys():
+                        # A stuck spacebar would pan instead of hitting the heading below.
+                        for vk,scan in ((0x20,0x39),(0x09,0x0F)):
+                            assert u.PostMessageW(hwnd,0x100,vk,(scan<<16)|1)
+                            assert u.PostMessageW(hwnd,0x101,vk,(scan<<16)|0xC0000001)
+                    self.test("native_light_theme",light)
+                    self.test("native_editor",lambda:editor_workflow(ask,post_keys,board,self.out,lambda path:capture_owned(hwnd,p.pid,path)))
+                return result
             finally:
                 if hwnd and p.poll() is None:u.PostMessageW(hwnd,0x10,0,0)
                 elif p.poll() is None:p.terminate()
@@ -373,6 +545,19 @@ class Runner:
                 except subprocess.TimeoutExpired:
                     p.kill();p.wait()
                     raise RuntimeError("native WM_CLOSE failed, isolated child forcibly stopped")
+
+def fixture_samples(rows):
+    # Check for the fixture itself, even on a light canvas. Allow small rounding errors.
+    colors=(bytes.fromhex("f5f2e8"),bytes.fromhex("4965b5"))
+    hits=[0,0]
+    for y in range(60,len(rows)-40,4):
+        row=rows[y]
+        for i in range(3*40,len(row)-3*40,12):
+            for k,color in enumerate(colors):
+                if abs(row[i]-color[0])<=3 and abs(row[i+1]-color[1])<=3 and abs(row[i+2]-color[2])<=3:
+                    hits[k]+=1
+    assert hits[0]>=40 and hits[1]>=4,("missing artboard background or blue mark",hits)
+    return dict(cream=hits[0],blue=hits[1])
 
 def capture_owned(hwnd,pid,path):
     """Only capture the synthetic, owned window. No desktop-wide capture."""
@@ -411,13 +596,15 @@ def capture_owned(hwnd,pid,path):
         light=sum(1 for color in center if min(color)>160)
         assert len(set(center))>=12 and light>=12,"blank/dark or titlebar-only screenshot; no artboard visual proof"
         out=png_rgb(w,h,rows);path.write_bytes(out)
-        return dict(png_meta(out,(w,h)),sampled_colors=len(distinct),interior_light_samples=light,method="PrintWindow only, exact owned HWND")
+        return dict(png_meta(out,(w,h)),fixture_samples=fixture_samples(rows),sampled_colors=len(distinct),interior_light_samples=light,method="PrintWindow only, exact owned HWND")
     finally:
         if old:g.SelectObject(mem,old)
         g.DeleteObject(bmp);g.DeleteDC(mem);u.ReleaseDC(hwnd,dc)
 
 def main():
+    if not __debug__:raise SystemExit("QA requires Python assertions. Remove -O or PYTHONOPTIMIZE.")
     ap=argparse.ArgumentParser()
+    ap.add_argument("--baseline",help="pre-change Windows executable for same-host GUI comparisons")
     ap.add_argument("--binary");ap.add_argument("--out");ap.add_argument("--rounds",type=int,default=12)
     ap.add_argument("--gui",action="store_true");ap.add_argument("--gui-count",type=int,default=20)
     ap.add_argument("--require-d3d",action="store_true");ap.add_argument("--self-test",action="store_true")
@@ -428,9 +615,41 @@ def main():
         assert summary(list(range(1,21)))["p95_ms"]==19
         try:png_meta(b[:30]+bytes([b[30]^1])+b[31:]);raise AssertionError("corruption not detected")
         except AssertionError as e:assert str(e)!="corruption not detected"
+        def rejects(check):
+            try:check()
+            except AssertionError:return
+            raise AssertionError("invalid evidence accepted")
+        trace=wheel_trace()
+        assert len(trace)==120 and sum(c["zoom"] for c in trace)==80
+        times=summary(range(120,0,-1))
+        assert (times["p50_ms"],times["p95_ms"],times["p99_ms"])==(60.5,114,119)
+        warp=dict(driver="hardware",kind="warp",description="Basic Render Driver",vendor_id=0x1414,device_id=0x8c,
+                  flags=2,feature_level=0xb000,policy="cpu")
+        auto="NAPKIN_D3D "+json.dumps(warp)
+        forced="NAPKIN_D3D "+json.dumps(dict(warp,policy="d3d"))
+        cpu=[dict(byCpu=True)]
+        gpu=[dict(byCpu=False)]
+        assert renderer("default",cpu,auto,True,False)==(True,warp)
+        assert renderer("d3d",gpu,forced,True,False)[0] is False
+        assert renderer("refuse",cpu,forced+"\nframes in a row: 3",True,False)[0]
+        assert renderer("default",gpu,"",True,True)==(False,None)
+        rejects(lambda:renderer("d3d",gpu+cpu,forced,True,False))
+        rejects(lambda:renderer("default",gpu,auto,True,False))
+        rejects(lambda:renderer("default",gpu,"",True,False))
+        rejects(lambda:renderer("refuse",cpu,forced,True,False))
+        sample=dict(fixture_sha256="abc",trace_sha256=digest(trace),camera_sha256="cam",viewport=[800,600],
+                    dpi=96,board_cards=20,mode="default",by_cpu=False,observed_os_peak_bytes=1000,
+                    qa_roundtrip=times,draw_instrumentation=times,acquire=times)
+        assert compare(sample,dict(sample,observed_os_peak_bytes=900))["observed_os_peak_bytes"]["change_percent"]==-10
+        rejects(lambda:compare(sample,dict(sample,camera_sha256="different")))
+        rejects(lambda:compare(sample,dict(sample,fixture_sha256="different")))
+        rejects(lambda:fixture_samples([bytes.fromhex("f5f2e8")*240]*200))
+        assert fixture_samples([(bytes.fromhex("f5f2e8")*120+bytes.fromhex("4965b5")*120)]*200)["blue"]>4
         print("QA helper self-tests PASS");return
     if not a.binary or not a.out:ap.error("--binary and --out are required")
     if not 3<=a.rounds<=100 or not 3<=a.gui_count<=200:ap.error("invalid benchmark count")
+    if (a.require_d3d or a.baseline) and not a.gui:ap.error("--baseline and --require-d3d need --gui")
+    if a.baseline:a.baseline=str(pathlib.Path(a.baseline).resolve(strict=True))
     r=Runner(a)
     r.test("cli_help",lambda:r.call("--help")[1])
     r.test("absolute_path_inspect",lambda:r.inspect(r.page))
@@ -451,8 +670,21 @@ def main():
         for name in ("native_directory_junction_boundary","native_file_symlink_boundary_and_atomic_write"):
             r.report["tests"][name]={"status":"SKIP","why":"not Windows; native Windows reparse point proof required"}
     if a.gui:
-        for mode in ("default","cpu","refuse"):
-            r.test("native_gui_"+mode,lambda mode=mode:r.gui(mode,a.gui_count,a.require_d3d))
+        modes=("default","d3d","cpu","refuse")
+        r.report["gui_order"]=[]
+        if a.baseline:
+            r.report["baseline_sha256"]=sha(pathlib.Path(a.baseline).read_bytes())
+        for i,mode in enumerate(modes):
+            paired=a.baseline and mode!="refuse"
+            order=(True,False) if i%2==0 else (False,True)
+            for baseline in (order if paired else (False,)):
+                label=("baseline_" if baseline else "")+"native_gui_"+mode
+                r.report["gui_order"].append(label)
+                r.test(label,lambda:r.gui(mode,a.gui_count,a.require_d3d,a.baseline if baseline else None))
+            if paired:
+                before,after=[r.report["tests"][prefix+"native_gui_"+mode] for prefix in ("baseline_","")]
+                if before["status"]==after["status"]=="PASS":
+                    r.test("compare_"+mode,lambda:compare(before["details"],after["details"]))
     else:r.report["tests"]["native_gui"]={"status":"SKIP","why":"not explicitly requested; native isolated Windows desktop required"}
     r.report["failures"]=[k for k,v in r.report["tests"].items() if v["status"]=="FAIL"]
     (r.out/"report.json").write_text(json.dumps(r.report,indent=2,ensure_ascii=False),encoding="utf8")

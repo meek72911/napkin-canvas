@@ -106,6 +106,7 @@ pub fn event_json(event: mac.Event) -> str {
         },
         .PointerMoved { x, y } => "{\"event\":\"PointerMoved\",\"x\":$x,\"y\":$y}",
         .PointerEntered { x, y } => "{\"event\":\"PointerEntered\",\"x\":$x,\"y\":$y}",
+        .PointerCancelled => "{\"event\":\"PointerCancelled\"}",
         .PointerLeft { x, y } => "{\"event\":\"PointerLeft\",\"x\":$x,\"y\":$y}",
         .PointerButton { state, button, x, y, clicks, activation } => {
             let pressed = state == .Pressed

@@ -24,6 +24,11 @@ priv fn shortcut_key(logical: mac.Key, physical: mac.PhysicalKey) -> str {
     }
 }
 
+/// Windows key-up carries a physical code but no character.
+priv fn is_space_key(logical: mac.Key, physical: mac.PhysicalKey) -> bool {
+    physical is .Code(.Space) || logical == .Character(" ")
+}
+
 /// What a key press types, or `None` for one that only means something.
 priv fn typed(text: Option<str>) -> Option<str> {
     let .Some(s) = text else { return .None }

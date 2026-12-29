@@ -43,6 +43,14 @@ pub fn texture_edge_for(device_w: f32, viewport: [u32; 2], thumbnail_w: Option<i
     .Some(TEXTURE_EDGES[TEXTURE_EDGES.len() - 1])
 }
 
+/// During a gesture the thumbnail can stand in until the settle redraw.
+/// Without one, request the smallest useful level to avoid live vector replay.
+pub fn interaction_edge(device_w: f32, page: [u32; 2], thumbnail: Option<i32>, moving: bool) -> Option<u32> {
+    if !moving { return texture_edge_for(device_w, page, thumbnail) }
+    if thumbnail is .Some(w) && w > 0 { return .None }
+    .Some(TEXTURE_EDGES[0])
+}
+
 /// One artboard as `ArtboardTextures.frame` sees it this frame.
 pub struct TextureRequest {
     pub id: str

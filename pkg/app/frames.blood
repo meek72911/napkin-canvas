@@ -37,6 +37,7 @@ pub fn Frames.new() -> Frames needs { Drawing, std.sys.Env } fails { AppError } 
     if std.os.target() is .Windows {
         if way == "cpu" { return Frames { notice: .Some("NAPKIN_GPU asks for it") } }
         let dev = mac.metal_device()
+        if dev == 0 && mac.software_cpu() { return Frames { notice: .Some("Windows selected a software adapter") } }
         let queue = mac.metal_queue()
         if dev == 0 || queue == 0 { return Frames { notice: .Some("no graphics device") } }
         return Frames.on(dev, queue, way)
@@ -142,9 +143,10 @@ fn Frames.paint(mut f: Frames, device: u64, queue: u64, target: u64, w: i32, h: 
 }
 /// The frame rasterized on the CPU and blitted directly to the Win32 DIB backbuffer.
 priv fn paint_by_cpu_win(p: gfx.Picture, images: sk.Handles, w: i32, h: i32) -> bool needs { mac.Sys, sk.Lib } {
-    let px = shot.window_pixels(p, images, w, h)
+    if w <= 0 || h <= 0 || w > 16384 || h > 16384 || w.to_i64() * h.to_i64() > 67108864 { return false }
+    let px = shot.window_words(p, images, w, h)
     if px.is_empty() { return false }
-    mac.present_bgra(px, w, h)
+    mac.present_words(px, w, h)
 }
 
 /// The frame as one texture, copied: that needs no shader, and works on every device Metal has.

@@ -42,6 +42,14 @@ Artboards are drawn, never executed: no JavaScript runs, and nothing is loaded f
 | `Shift+2` | Show the selection |
 | `Shift+0` or `Cmd+0` | Zoom to 100% |
 | `Cmd+=` and `Cmd+-` | Zoom in and out |
+| `Tab` or `Shift+Tab` | Select the next or previous card in board order, including obscured cards, outside text and artboard editing |
+| `Enter` | Open the selected artboard or edit the selected note, idea or text card |
+
+On Windows, use `Ctrl+Left` and `Ctrl+Right` to move by word, or add `Shift` to select. `Ctrl+Backspace` and `Ctrl+Delete` remove words. `Ctrl+Home` and `Ctrl+End` reach the beginning and end of the text. A failed clipboard copy keeps the selected text in place on Cut.
+
+### Windows rendering
+
+The Windows host uses Direct3D 11 by default on graphics adapters. On a recognized software adapter such as WARP it draws directly to the CPU backbuffer. Use `$env:NAPKIN_GPU = "d3d"` in PowerShell to request Direct3D even on a software adapter, or `$env:NAPKIN_GPU = "cpu"` to choose CPU drawing. Run `Remove-Item Env:NAPKIN_GPU` to return to automatic selection. Direct3D can still fall back to the CPU after failures. Selecting Direct3D alone does not confirm a physical GPU.
 
 ## Tools
 

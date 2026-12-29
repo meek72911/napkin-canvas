@@ -77,16 +77,22 @@ pub fn image_of_picture(p: gfx.Picture, known: sk.Handles, w: i32, h: i32) -> sk
     give_raster(move o)
     image_from(move c, w, h)
 }
-/// `p` on `w` times `h` black pixels, blue, green, red, alpha, as windows have them; none when it is too large.
-pub fn window_pixels(p: gfx.Picture, known: sk.Handles, w: i32, h: i32) -> Vec<u8> needs { sk.Lib } {
+/// Raw raster words for the Windows DIB, avoiding an intermediate full-frame byte buffer.
+pub fn window_words(p: gfx.Picture, known: sk.Handles, w: i32, h: i32) -> Vec<u32> needs { sk.Lib } {
     if !fits_raster(w, h) { return [] }
     let o = take_raster()
     let c = o.draw(p, known, gfx.IDENTITY, w, h, gfx.BLACK)
     give_raster(move o)
-    if c.gave_up() { return [] }
-    let px: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
-    c.each_row(0, h, { row => for v in row { px.push_u32_le((v & 0xff00ff00) | ((v >> 16) & 0xff) | ((v & 0xff) << 16)) } })
+    let words: Vec<u32> = if c.gave_up() { [] } else { c.take_words() }
     end_canvas(move c)
+    words
+}
+/// Blue, green, red, alpha for texture uploads.
+pub fn window_pixels(p: gfx.Picture, known: sk.Handles, w: i32, h: i32) -> Vec<u8> needs { sk.Lib } {
+    let words = window_words(p, known, w, h)
+    let px: Vec<u8> = Vec.with_capacity(words.len() * 4)
+    for v in words { px.push_u32_le((v & 0xff00ff00) | ((v >> 16) & 0xff) | ((v & 0xff) << 16)) }
+    sk.empty_words(mut words[..])
     px
 }
 /// The same as pixels: red, green, blue, alpha, not premultiplied.

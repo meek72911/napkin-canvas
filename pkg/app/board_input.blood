@@ -70,7 +70,8 @@ pub fn BoardView.on_event(mut v: BoardView, mut ui: render.Ui, event: mac.Event)
                 v.on_middle_button(mut ui, at, down)
             }
         }
-        .MouseWheel { delta, .. } => {
+        .MouseWheel { delta, x, y, .. } => {
+            v.cursor = model.Point.new(x, y)
             let (dx, dy) = match delta {
                 .LineDelta(x, y) => (x * LINE_SCROLL_POINTS, y * LINE_SCROLL_POINTS)
                 .PointDelta(x, y) => (x, y)
@@ -79,7 +80,8 @@ pub fn BoardView.on_event(mut v: BoardView, mut ui: render.Ui, event: mac.Event)
             v.camera_moved_ns = .Some(mac.now_ns())
             mac.request_redraw()
         }
-        .PinchGesture { delta, .. } => {
+        .PinchGesture { delta, x, y, .. } => {
+            v.cursor = model.Point.new(x, y)
             v.it.on_pinch(delta, v.cursor)
             v.camera_moved_ns = .Some(mac.now_ns())
             mac.request_redraw()
@@ -96,11 +98,15 @@ pub fn BoardView.on_event(mut v: BoardView, mut ui: render.Ui, event: mac.Event)
         .Ime(.Commit(text)) => v.type_text(mut ui, text)
         // Coming back from System Settings, access may have been given back.
         .Focused(true) => v.retry_failed_loads()
-        .Focused(false) => {
-            v.set_modifiers(mac.ModifiersState.from_bits(0))
+        .Focused(false) | .PointerCancelled => {
+            if event is .Focused(false) { v.set_modifiers(mac.ModifiersState.from_bits(0)) }
             v.it.space_held = false
+            v.middle_pan = false
             v.hud_press = false
             v.minimap_drag = false
+            let cmds = v.it.cancel_pointer(mut v.board)
+            v.execute(mut ui, cmds, Before {})
+            v.apply_remote_board(mut ui)
         }
         _ => {}
     }
@@ -283,7 +289,7 @@ fn BoardView.toggle_menu(mut v: BoardView) needs { std.sys.Clock, std.sys.Env, s
 
 fn BoardView.reveal_folder(mut v: BoardView) needs { AppServices } {
     v.menu = .None
-    try { launch(reveal_command(v.folder))? } catch { why => v.show_toast("Could not show the folder: ${io_text(why)}") }
+    try { show_folder(v.folder)? } catch { why => v.show_toast("Could not show the folder: ${io_text(why)}") }
 }
 
 /// Opens the board in this row of the menu in a window of its own.
@@ -314,7 +320,8 @@ fn BoardView.focus_agent(mut v: BoardView, name: str) needs { AppServices } {
 // ---- keyboard
 
 fn is_primary(m: mac.ModifiersState) -> bool {
-    if std.os.target() is .MacOs { m.meta } else { m.control }
+    // AltGr is reported as Ctrl+Alt on Windows. Its printable keys belong to the editor.
+    if std.os.target() is .MacOs { m.meta } else { m.control && !(std.os.target() is .Windows && m.alt) }
 }
 
 fn BoardView.on_key(mut v: BoardView, mut ui: render.Ui, event: mac.KeyEvent) needs { AppServices } {
@@ -330,7 +337,7 @@ fn BoardView.on_key(mut v: BoardView, mut ui: render.Ui, event: mac.KeyEvent) ne
         if pressed { v.on_editor_key(mut ui, event.logical_key, key, event.text, primary, held.shift, held.alt) }
         return
     }
-    if event.logical_key == .Character(" ") && !primary {
+    if is_space_key(event.logical_key, event.physical_key) && (!pressed || !primary) {
         if !pressed || !event.repeat {
             v.it.space_held = pressed
             v.update_cursor()
@@ -388,16 +395,13 @@ fn BoardView.on_editor_shortcut(mut v: BoardView, mut ui: render.Ui, letter: str
         "a" => v.edit(mut ui, { mut e => e.select_all() })
         "z" => v.edit(mut ui, { mut e => { let _ = if shift { e.redo() } else { e.undo() } } })
         "y" => v.edit(mut ui, { mut e => { let _ = e.redo() } })
-        "c" => {
+        "c" | "x" => {
             let chosen: Option<str> = if v.card_editor is .Some(open) { open.editor.selected_text() } else if v.manager.inline_editor is .Some(e) { e.selected_text() } else { .None }
-            if chosen is .Some(text) && !mac.set_clipboard(text) { v.show_toast("Copy failed: the clipboard is unavailable") }
+            let .Some(text) = chosen else { return }
+            if !mac.set_clipboard(text) { return v.show_toast("Copy failed: the clipboard is unavailable") }
+            if letter == "x" { v.edit(mut ui, { mut e => { let _ = e.delete_selection() } }) }
         }
-        "x" => {
-            let cut: Option<str> = .None
-            v.edit(mut ui, { mut e => cut = e.cut() })
-            if cut is .Some(text) && !mac.set_clipboard(text) { v.show_toast("Cut failed: the clipboard is unavailable") }
-        }
-        "v" => if mac.clipboard_text() is .Some(text) { v.edit(mut ui, { mut e => e.insert_text(text) }) }
+        "v" => if mac.clipboard_text() is .Some(text) && !text.is_empty() { v.edit(mut ui, { mut e => e.insert_text(text) }) }
         _ => {}
     }
 }

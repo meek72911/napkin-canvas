@@ -135,6 +135,12 @@ jobs:
           blood --version
       - run: blood pkg fetch
       - run: blood check
+      - name: DIB color, stride and damage tests
+        run: |
+          clang -O2 -Wall -Werror tools/windows_damage_test.c -o "$env:RUNNER_TEMP/damage.exe"
+          if ($LASTEXITCODE -ne 0) { throw "DIB test compilation failed" }
+          & "$env:RUNNER_TEMP/damage.exe"
+          if ($LASTEXITCODE -ne 0) { throw "DIB damage mismatch" }
       - name: Package tests
         id: package_tests
         run: |
@@ -201,10 +207,31 @@ jobs:
         if: ${{ !cancelled() && steps.release_build.outcome == 'success' }}
         with:
           python-version: '3.12'
+      - name: Build reviewed Windows baseline on the same runner
+        if: ${{ !cancelled() && steps.release_build.outcome == 'success' && github.repository == 'meek72911/napkin-canvas' && github.ref == 'refs/heads/windows-port' }}
+        run: |
+          $base = 'da8be9dfda42d944d9cda6ad72ffeb63b5d8f15d'
+          $dir = Join-Path $env:RUNNER_TEMP 'napkin-baseline'
+          git fetch --no-tags --depth=1 origin $base
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline unavailable' }
+          git worktree add --detach $dir $base
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline checkout failed' }
+          Push-Location $dir
+          try {
+            if ((git rev-parse HEAD) -ne $base) { throw 'Unexpected baseline checkout' }
+            blood pkg fetch
+            if ($LASTEXITCODE -ne 0) { throw 'Baseline package verification failed' }
+            blood build --release pkg/napkin -o "$env:RUNNER_TEMP/baseline.exe"
+            if ($LASTEXITCODE -ne 0) { throw 'Baseline compilation failed' }
+          } finally { Pop-Location }
       - name: Isolated native CLI, MCP and GUI acceptance
         if: ${{ !cancelled() && steps.release_build.outcome == 'success' && steps.setup_python.outcome == 'success' }}
         run: |
-          python tools/windows_acceptance.py --binary target/release/napkin.exe --out "$env:RUNNER_TEMP/napkin-windows-qa" --gui --require-d3d
+          python -I tools/windows_acceptance.py --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Acceptance helper tests failed' }
+          $comparison = @()
+          if (Test-Path -LiteralPath "$env:RUNNER_TEMP/baseline.exe") { $comparison = @('--baseline', "$env:RUNNER_TEMP/baseline.exe") }
+          python -I tools/windows_acceptance.py --rounds 100 @comparison --binary target/release/napkin.exe --out "$env:RUNNER_TEMP/napkin-windows-qa" --gui --require-d3d
           if ($LASTEXITCODE -ne 0) { throw "Windows acceptance failed; inspect uploaded receipts" }
       - name: Portable ZIP and isolated install/rollback verification
         if: ${{ !cancelled() && steps.release_build.outcome == 'success' }}

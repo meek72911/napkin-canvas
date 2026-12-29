@@ -20,8 +20,10 @@
 #include <dxgi1_2.h>
 #include <d3dcompiler.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -71,6 +73,7 @@ typedef struct NkDevice {
     ID3D11Buffer *cb_offsets;
     uint64_t allocated_bytes;
     int timing_active; // one timestamp-disjoint interval at a time, guarded by lock
+    int warp_requested;
 } NkDevice;
 
 typedef struct NkQueue {
@@ -157,6 +160,7 @@ static NkTexture *g_back_tex = NULL;
 static uint32_t g_sc_w = 0;
 static uint32_t g_sc_h = 0;
 static int g_present_failed = 0;
+static int g_software_cpu = 0;
 
 extern uint64_t nk_win_now_ns(void);
 extern uint64_t nk_win_hwnd(void);
@@ -333,7 +337,7 @@ static const char *NK_HLSL_SOURCE =
 "    if ((skind & NEAREST) != 0) q = floor(q) + 0.5;\n"
 "    float2 uv = q * sinfo.xy;\n"
 "    uint tile = (skind >> 8) & 3;\n"
-"    if (tile == 0) return tex0.SampleLevel(s_clamp, uv, sinfo.z);\n"
+"    [branch] if (tile == 0) return tex0.SampleLevel(s_clamp, uv, sinfo.z);\n"
 "    if (tile == 1) return tex0.SampleLevel(s_wrap, uv, sinfo.z);\n"
 "    if (tile == 2) return tex0.SampleLevel(s_mirror, uv, sinfo.z);\n"
 "    return tex0.SampleLevel(s_border, uv, sinfo.z);\n"
@@ -346,31 +350,35 @@ static const char *NK_HLSL_SOURCE =
 "    float4 inner_r = ld4(buf1, so + 48);\n"
 "    float4 color   = ld4(buf1, so + 64);\n"
 "    float4 turn    = ld4(buf1, so + 80);\n"
-"    float4 to_p    = ld4(buf1, so + 96);\n"
-"    float2 p_at    = ld2(buf1, so + 112);\n"
-"    float2 smask   = ld2(buf1, so + 120);\n"
-"    float4 sinfo   = ld4(buf1, so + 128);\n"
-"    float4 spart   = ld4(buf1, so + 144);\n"
 "    uint skind     = buf1.Load(so + 160);\n"
 "    uint sclip     = buf1.Load(so + 164);\n"
 "    float2 at = inp.pos.xy + f_origin;\n"
 "    float k;\n"
 "    if ((skind & MASKED) != 0) {\n"
+"        float2 smask = ld2(buf1, so + 120);\n"
 "        k = in_box(at, outer) * wound(tex1.Load(int3(int2(at + smask), 0)).r, skind);\n"
+"    } else if ((skind & CENTERS) != 0) {\n"
+"        float2 p = into_frame(at, turn);\n"
+"        k = (all(p >= outer.xy) && all(p < outer.zw)) ? 1.0 : 0.0;\n"
 "    } else {\n"
 "        float2 p = into_frame(at, turn);\n"
 "        k = in_round_box(p, outer, outer_r);\n"
 "        if (inner.x < inner.z) k = max(0.0, k - in_round_box(p, inner, inner_r));\n"
 "        if ((skind & HARD) != 0) k = (holds(p, outer, outer_r) && !(inner.x < inner.z && holds(p, inner, inner_r))) ? 1.0 : 0.0;\n"
-"        if ((skind & CENTERS) != 0) k = (all(p >= outer.xy) && all(p < outer.zw)) ? 1.0 : 0.0;\n"
 "    }\n"
 "    k *= let_through(sclip, at);\n"
 "    uint paint = skind & PAINT;\n"
-"    if (paint == 0) return color * k;\n"
+"    [branch] if (paint == 0) return color * k;\n"
+"    float4 to_p = ld4(buf1, so + 96);\n"
+"    float2 p_at = ld2(buf1, so + 112);\n"
+"    float4 sinfo = ld4(buf1, so + 128);\n"
+"    float4 spart = ld4(buf1, so + 144);\n"
 "    float2 q = float2(dot(to_p.xz, at), dot(to_p.yw, at)) + p_at;\n"
-"    if (paint == 5) return color * picture_eval(q, skind, sinfo, spart).a * k;\n"
-"    float4 src = (paint == 1) ? picture_eval(q, skind, sinfo, spart) : gradient_eval(q, skind, sinfo, spart);\n"
-"    return src * color.a * k;\n"
+"    [branch] if (paint == 1 || paint == 5) {\n"
+"        float4 src = picture_eval(q, skind, sinfo, spart);\n"
+"        return paint == 5 ? color * src.a * k : src * color.a * k;\n"
+"    }\n"
+"    return gradient_eval(q, skind, sinfo, spart) * color.a * k;\n"
 "}\n"
 "\n"
 "// Glyph: 32 bytes (at:8, size:4, from:4, color:4, clip:4, kind:4, spare:4)\n"
@@ -515,7 +523,8 @@ uint64_t nk_d3d_new_device(void) {
     ID3D11Device *dev = NULL;
     ID3D11DeviceContext *ctx = NULL;
     HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, fls, 2, D3D11_SDK_VERSION, &dev, &got, &ctx);
-    if (FAILED(hr) || !dev || !ctx) {
+    int warp_requested = FAILED(hr) || !dev || !ctx;
+    if (warp_requested) {
         // Software WARP fallback if no hardware adapter is available (e.g. headless CI VM).
         hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_WARP, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, fls, 2, D3D11_SDK_VERSION, &dev, &got, &ctx);
         if (FAILED(hr) || !dev || !ctx) return 0;
@@ -530,6 +539,7 @@ uint64_t nk_d3d_new_device(void) {
     d->hdr.refs = 1;
     d->dev = dev;
     d->ctx = ctx;
+    d->warp_requested = warp_requested;
     InitializeCriticalSection(&d->lock);
 
     D3D11_RASTERIZER_DESC rd;
@@ -786,7 +796,13 @@ uint64_t nk_d3d_new_texture(uint64_t device, uint32_t format, uint32_t w, uint32
             return 0;
         }
     }
-    t->bytes = (uint64_t)w * (uint64_t)h * (uint64_t)bpp_of(format);
+    // Count the full chain, including narrow levels where one side stays 1.
+    for (;;) {
+        t->bytes += (uint64_t)w * h * bpp_of(format);
+        if (!mips || (w == 1 && h == 1)) break;
+        if (w > 1) w /= 2;
+        if (h > 1) h /= 2;
+    }
     InterlockedAdd64((volatile LONG64 *)&d->allocated_bytes, (LONG64)t->bytes);
     return (uint64_t)(uintptr_t)t;
 }
@@ -1210,13 +1226,69 @@ static void release_backbuffer(void) {
     }
 }
 
+static int adapter_description(ID3D11Device *dev, DXGI_ADAPTER_DESC1 *desc) {
+    IDXGIDevice *dxgi = NULL;
+    IDXGIAdapter *base = NULL;
+    IDXGIAdapter1 *adapter = NULL;
+    int ok = SUCCEEDED(ID3D11Device_QueryInterface(dev, &IID_IDXGIDevice, (void **)&dxgi)) &&
+             SUCCEEDED(IDXGIDevice_GetAdapter(dxgi, &base)) &&
+             SUCCEEDED(IDXGIAdapter_QueryInterface(base, &IID_IDXGIAdapter1, (void **)&adapter)) &&
+             SUCCEEDED(IDXGIAdapter1_GetDesc1(adapter, desc));
+    if (adapter) IDXGIAdapter1_Release(adapter);
+    if (base) IDXGIAdapter_Release(base);
+    if (dxgi) IDXGIDevice_Release(dxgi);
+    return ok;
+}
+
+// DXGI's primary Microsoft Basic adapter can have display outputs and no
+// SOFTWARE flag. A successful HARDWARE request alone does not identify a GPU.
+static int prefer_window_cpu(NkDevice *d) {
+    DXGI_ADAPTER_DESC1 a = {0};
+    int known = adapter_description(d->dev, &a);
+    if (!known) memset(&a, 0, sizeof a);
+    int warp = d->warp_requested || (known && a.VendorId == 0x1414 && a.DeviceId == 0x8c);
+    int software = warp || (known && (a.Flags & DXGI_ADAPTER_FLAG_SOFTWARE));
+    WCHAR mode[16] = {0};
+    DWORD n = GetEnvironmentVariableW(L"NAPKIN_GPU", mode, 16);
+    int force = n > 0 && n < 16 && (!wcscmp(mode, L"d3d") || !wcscmp(mode, L"refuse"));
+    int cpu = software && !force;
+    if (GetEnvironmentVariableW(L"NAPKIN_QA_SOCK", NULL, 0)) {
+        char name[512] = {0}, escaped[1024];
+        a.Description[127] = 0;
+        WideCharToMultiByte(CP_UTF8, 0, a.Description, -1, name, sizeof name, NULL, NULL);
+        size_t to = 0;
+        for (size_t i = 0; name[i]; ++i) {
+            if (name[i] == '"' || name[i] == '\\') escaped[to++] = '\\';
+            escaped[to++] = (unsigned char)name[i] < 32 ? '?' : name[i];
+        }
+        escaped[to] = 0;
+        fprintf(stderr, "NAPKIN_D3D {\"driver\":\"%s\",\"kind\":\"%s\",\"description\":\"%s\","
+                "\"vendor_id\":%u,\"device_id\":%u,\"flags\":%u,\"feature_level\":%u,\"policy\":\"%s\"}\n",
+                d->warp_requested ? "warp" : "hardware",
+                warp ? "warp" : software ? "software" : known ? "non_software" : "unknown",
+                escaped, a.VendorId, a.DeviceId, a.Flags, (UINT)ID3D11Device_GetFeatureLevel(d->dev),
+                cpu ? "cpu" : "d3d");
+        fflush(stderr);
+    }
+    return cpu;
+}
+
+int nk_d3d_win_software_cpu(void) {
+    return g_software_cpu;
+}
+
 static int ensure_swapchain(uint32_t w, uint32_t h) {
     HWND hwnd = (HWND)(uintptr_t)nk_win_hwnd();
-    if (!hwnd || w == 0 || h == 0 || g_present_failed) return 0;
+    if (!hwnd || w == 0 || h == 0 || g_present_failed || g_software_cpu) return 0;
     if (g_win_dev && FAILED(ID3D11Device_GetDeviceRemovedReason(g_win_dev->dev))) return 0;
     if (!g_win_dev) {
         uint64_t dh = nk_d3d_new_device();
         if (!dh) return 0;
+        if (prefer_window_cpu((NkDevice *)(uintptr_t)dh)) {
+            g_software_cpu = 1;
+            nk_d3d_free(dh);
+            return 0;
+        }
         g_win_dev = (NkDevice *)(uintptr_t)dh;
         g_win_queue = (NkQueue *)(uintptr_t)nk_d3d_new_queue(dh);
     }
@@ -1353,5 +1425,6 @@ void nk_d3d_win_shutdown(void) {
     g_sc_w = 0;
     g_sc_h = 0;
     g_present_failed = 0;
+    g_software_cpu = 0;
 }
 #endif

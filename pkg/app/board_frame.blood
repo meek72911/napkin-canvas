@@ -167,10 +167,14 @@ fn BoardView.request_textures(mut v: BoardView, fast: bool, device: u64) needs {
         let visible = r.x < seen.right() && r.right() > seen.x && r.y < seen.bottom() && r.bottom() > seen.y
         let page = card.viewport_or_default()
         let device_w = card.w.to_f32() * device_scale
-        let thumbnail: Option<i32> = if (try v.manager.thumbnails.get(card.id)) is .Ok(image) { .Some(image.width()) } else { .None }
+        let edge: Option<u32> = .None
+        if visible {
+            let thumbnail: Option<i32> = if (try v.manager.thumbnails.get(card.id)) is .Ok(image) { .Some(image.width()) } else { .None }
+            edge = render.interaction_edge(device_w, page, thumbnail, fast && editing != card.id)
+        }
         requests.push(render.TextureRequest {
             id: card.id.clone(), picture_id: picture.id(), viewport: page,
-            edge: if visible { render.texture_edge_for(device_w, page, thumbnail) } else { .None },
+            edge,
         })
         if !visible { continue }
         // Past the largest texture, the part on screen gets an image of its own. The artboard being
@@ -220,8 +224,10 @@ priv fn part_on_screen(r: model.Rect, seen: model.Rect, page: [u32; 2]) -> sk.Re
 fn BoardView.paint(v: BoardView, mut c: gfx.Canvas, mut ui: render.Ui, fast: bool) -> Vec<render.HudHitTarget> needs { mac.Sys, sk.Lib } {
     let images: Map<str, render.Blit> = Map.new()
     let details: Map<str, render.ArtboardDetail> = Map.new()
+    let (w, h) = viewport()
+    let seen = render.visible_world_rect(v.it.camera, (w.to_f32(), h.to_f32()))
     for card in v.board.cards {
-        if !(card.kind is .Artboard) { continue }
+        if !(card.kind is .Artboard) || !render.card_on_screen(seen, v.it.camera.z, card) { continue }
         if v.textures.image(card.id) is .Some(texture) {
             images.insert(card.id.clone(), texture)
         } else if (try v.manager.thumbnails.get(card.id)) is .Ok(small) {
@@ -242,7 +248,6 @@ fn BoardView.paint(v: BoardView, mut c: gfx.Canvas, mut ui: render.Ui, fast: boo
     while first > 0 && v.broadcasts[first - 1].timestamp_ms >= fresh { first -= 1 }
     let status = v.status_text() ?? ""
     let typed_text = if v.card_editor is .Some(open) { open.editor.display_text() } else { "" }
-    let (w, h) = viewport()
     let state = render.SceneState {
         board: v.board,
         camera: v.it.camera,

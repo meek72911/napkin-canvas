@@ -200,7 +200,7 @@ pub fn BoardView.leave(mut v: BoardView, mut ui: render.Ui) -> mac.ModifiersStat
 
 fn BoardView.set_modifiers(mut v: BoardView, held: mac.ModifiersState) {
     v.modifiers = held
-    v.it.set_modifiers(held.shift, held.meta)
+    v.it.set_modifiers(held.shift, is_primary(held))
 }
 
 /// Finishes whatever text is being typed, in an artboard or on the board.

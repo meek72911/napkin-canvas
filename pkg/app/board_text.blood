@@ -151,11 +151,11 @@ fn BoardView.move_caret_rows(mut v: BoardView, mut ui: render.Ui, rows: i32, ext
 fn BoardView.sync_ime(mut v: BoardView) needs { mac.Sys } {
     let typing = v.is_typing()
     if typing == v.ime_on { return }
+    mac.set_ime_allowed(typing)
     if typing {
         let r = v.typed_rect() ?? model.Rect.new(0.0, 0.0, 1.0, 1.0)
         mac.set_ime_cursor_area(r.x, r.y, std.f64.max(r.w, 1.0), std.f64.max(r.h, 1.0))
     }
-    mac.set_ime_allowed(typing)
     v.ime_on = typing
 }
 

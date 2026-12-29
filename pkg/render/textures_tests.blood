@@ -235,3 +235,21 @@ test "the pool paints regions" {
         picture.free()
     }
 }
+
+
+test "a gesture reuses cached art and the settled frame asks for full detail" {
+    provide { sk.Lib } {
+        let c = cards(1)
+        let t = ArtboardTextures.with_budget(DEFAULT_TEXTURE_BYTES)
+        let thumb: Option<i32> = .Some(480)
+        assert run(mut t, c, |_| interaction_edge(1600.0, PAGE, thumb, true)).is_empty()
+        assert run(mut t, c, |_| interaction_edge(1600.0, PAGE, .None, true)) == [512]
+        assert run(mut t, c, |_| interaction_edge(1600.0, PAGE, thumb, true)).is_empty()
+        assert shown(t, c) == 1
+        assert run(mut t, c, |_| interaction_edge(1600.0, PAGE, thumb, false)) == [2048]
+        c[0].picture += 1
+        assert run(mut t, c, |_| interaction_edge(1600.0, PAGE, thumb, true)).is_empty()
+        assert shown(t, c) == 0
+        t.clear()
+    }
+}

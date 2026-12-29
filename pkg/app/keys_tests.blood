@@ -16,3 +16,30 @@ test "shortcuts go by the key's place whatever the layout" {
 test "control characters are not typed" {
     assert typed(.Some("я")) == .Some("я") && typed(.Some("\n")).is_none() && typed(.Some("")).is_none() && typed(.None).is_none()
 }
+
+test "space release works without printable key text" {
+    assert is_space_key(.Unidentified(32), .Code(.Space))
+    assert is_space_key(.Character(" "), .Unidentified(0))
+    assert !is_space_key(.Unidentified(0), .Code(.KeyP))
+}
+
+test "Windows Ctrl edits words and buffer ends without taking over AltGr" {
+    if std.os.target() is .Windows {
+        assert !is_primary(mac.ModifiersState.from_bits(6))
+        assert is_primary(mac.ModifiersState.from_bits(2))
+        let e = src.InlineTextEditor.plain("a", "first line\nword last")
+        edit_text(mut e, .ArrowLeft, true, true, false)
+        assert e.selected_text() == .Some("last")
+        edit_text(mut e, .Backspace, true, false, false)
+        assert e.buffer == "first line\nword "
+        assert e.undo()
+        edit_text(mut e, .Home, true, false, false)
+        assert e.cursor == 0
+        edit_text(mut e, .Delete, true, false, false)
+        assert e.buffer == " line\nword last"
+        edit_text(mut e, .End, true, false, false)
+        assert e.cursor == e.buffer.len()
+        edit_text(mut e, .Backspace, true, false, false)
+        assert e.buffer == " line\nword "
+    }
+}

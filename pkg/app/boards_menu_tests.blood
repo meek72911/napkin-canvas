@@ -80,3 +80,17 @@ test "another board opens in its own window on a free port" {
         assert std.text.join(other.args, "|") == "open|/work/pitch deck|--port|0|--project|draft|--data-dir|/data/pitch|--dark"
     }
 }
+
+test "Explorer refuses a missing Unicode folder without interpreting shell punctuation" {
+    if std.os.target() is .Windows {
+        provide { std.sys.Host, mac.Sys } {
+            let temp = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move temp)
+            let folder = std.path.join(temp.path(), "missing, Δ & % deck")
+            assert (try show_folder(folder)) is .Err(_)
+            let board = model.BoardRecord { folder: folder.clone(), data_dir: std.path.join(folder, ".canvas-data"), project: "default", opened_ms: 0, opens: 1 }
+            let cmd = open_command("C:/Program Files/Napkin/napkin.exe", board, .Dark)
+            assert cmd.args[1] == folder && cmd.args[2] == "--port" && cmd.args[3] == "0"
+        }
+    }
+}
